@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"app-deployment-platform/internal/deployment/domain"
+	"app-deployment-platform/internal/diagnostics"
 )
 
 var (
@@ -65,12 +66,14 @@ func NewRunner() *Runner {
 
 func (r *Runner) Run(ctx context.Context, dir string, env []string, callback func(string), name string, args ...string) error {
 	started := time.Now()
+	diagnostics.Record(ctx, "info", "脚本开始：%s", name)
 	log.Printf("[script] started command=%q work_dir=%q", name, dir)
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir, cmd.Env, cmd.WaitDelay = dir, env, 5*time.Second
 	reason, currentStep := "", ""
 	recent := make([]string, 0, maxFailureLines)
 	output := &progressWriter{consume: func(line string) {
+		line = diagnostics.Sanitize(line)
 		callback(line)
 		// 跟踪当前步骤并保留末尾输出。
 		if match := scriptStep.FindStringSubmatch(line); match != nil {
@@ -78,6 +81,10 @@ func (r *Runner) Run(ctx context.Context, dir string, env []string, callback fun
 			if strings.HasPrefix(line, "!!") && len(match) > 2 && strings.TrimSpace(match[2]) != "" {
 				reason = strings.TrimSpace(match[2])
 			}
+		}
+		// 识别打包脚本的配置导出步骤及具体失败原因。
+		if strings.Contains(line, "Step 3/5 生成 docs/agent_assemble") {
+			currentStep = "导出部署配置"
 		}
 		if line != "" {
 			line = bearerSecret.ReplaceAllString(line, "Bearer [已脱敏]")
@@ -91,8 +98,11 @@ func (r *Runner) Run(ctx context.Context, dir string, env []string, callback fun
 				recent = recent[len(recent)-maxFailureLines:]
 			}
 			log.Printf("[script] output command=%q line=%q", name, line)
+			diagnostics.Record(ctx, "info", "%s", line)
 		}
 		switch {
+		case strings.HasPrefix(line, "表结构查询失败："):
+			reason = line
 		case strings.Contains(line, "缺少依赖命令"):
 			reason = "服务器缺少打包部署工具依赖，请检查 README 中列出的命令。"
 		case strings.Contains(line, "同名应用"):
@@ -108,18 +118,26 @@ func (r *Runner) Run(ctx context.Context, dir string, env []string, callback fun
 		}
 	}}
 	cmd.Stdout, cmd.Stderr = output, output
-	if err := cmd.Run(); err != nil {
+	runErr := cmd.Run()
+	// 接收最后一行没有换行符的异常输出。
+	if len(output.pending) > 0 {
+		output.consume(string(output.pending))
+	}
+	if runErr != nil {
 		if ctx.Err() != nil {
 			reason = "执行超时或已中断"
 		}
 		if reason == "" {
 			reason = "请检查当前步骤所需的租户权限、工具依赖和应用配置。"
 		}
-		failure := &ScriptFailure{Reason: reason, Step: currentStep, Details: recent}
+		recent = append(recent, diagnostics.Sanitize(runErr.Error()))
+		failure := &ScriptFailure{Reason: diagnostics.Sanitize(reason), Step: currentStep, Details: recent}
+		diagnostics.Record(ctx, "error", "脚本失败：%s；耗时 %d ms；%v", name, time.Since(started).Milliseconds(), runErr)
 		log.Printf("[script] finished command=%q status=failed duration_ms=%d step=%q error=%q",
 			name, time.Since(started).Milliseconds(), currentStep, failure)
 		return failure
 	}
+	diagnostics.Record(ctx, "info", "脚本完成：%s；耗时 %d ms", name, time.Since(started).Milliseconds())
 	log.Printf("[script] finished command=%q status=success duration_ms=%d", name, time.Since(started).Milliseconds())
 	return nil
 }

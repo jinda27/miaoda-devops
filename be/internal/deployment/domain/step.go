@@ -1,17 +1,23 @@
 package domain
 
-import "time"
+import (
+	"time"
+
+	"app-deployment-platform/internal/diagnostics"
+)
 
 type Step struct {
-	Key              string     `json:"key"`
-	Label            string     `json:"label"`
-	Status           string     `json:"status"`
-	Detail           string     `json:"detail,omitempty"`
-	StartedAt        *time.Time `json:"startedAt,omitempty"`
-	FinishedAt       *time.Time `json:"finishedAt,omitempty"`
-	DurationMs       int64      `json:"durationMs"`
-	TimingIncomplete bool       `json:"timingIncomplete,omitempty"`
-	TimingEstimated  bool       `json:"timingEstimated,omitempty"`
+	Key              string              `json:"key"`
+	Label            string              `json:"label"`
+	Status           string              `json:"status"`
+	Detail           string              `json:"detail,omitempty"`
+	Logs             []diagnostics.Entry `json:"logs,omitempty"`
+	LogsTruncated    bool                `json:"logsTruncated,omitempty"`
+	StartedAt        *time.Time          `json:"startedAt,omitempty"`
+	FinishedAt       *time.Time          `json:"finishedAt,omitempty"`
+	DurationMs       int64               `json:"durationMs"`
+	TimingIncomplete bool                `json:"timingIncomplete,omitempty"`
+	TimingEstimated  bool                `json:"timingEstimated,omitempty"`
 }
 
 func (s *Step) SetStatus(status, detail string, now time.Time) {

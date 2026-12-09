@@ -3,6 +3,7 @@ package miaoda
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/url"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 
 	"app-deployment-platform/internal/deployment/domain"
 	"app-deployment-platform/internal/deployment/infrastructure/larkcli"
+	"app-deployment-platform/internal/diagnostics"
 )
 
 func (s *Client) DeploySource(ctx context.Context, j *domain.Job, work, source string) error {
@@ -39,7 +41,7 @@ func (s *Client) DeploySource(ctx context.Context, j *domain.Job, work, source s
 		}
 		if err := s.Lark.Run(ctx, work, j.Profile, &created, "apps", "+create", "--as", "user",
 			"--app-type", j.Source.Type, "--name="+j.Name, "--description="+j.Source.Description, "--json"); err != nil {
-			return errors.New("创建请求失败，请在妙搭检查是否已生成同名应用后再操作")
+			return fmt.Errorf("创建请求失败，请在妙搭检查是否已生成同名应用后再操作：%w", err)
 		}
 		if !domain.AppIDPattern.MatchString(created.Data.ID) {
 			return errors.New("妙搭未返回目标应用 ID，请在妙搭核对创建结果")
@@ -100,6 +102,7 @@ func (s *Client) DeploySource(ctx context.Context, j *domain.Job, work, source s
 			status = result.Data.releaseStatus
 		}
 		if status.Status != lastStatus {
+			diagnostics.Record(ctx, "info", "发布 %s 状态：%s", j.ReleaseID, status.Status)
 			log.Printf("[release] target_id=%s release_id=%s status=%q", j.TargetID, j.ReleaseID, status.Status)
 			lastStatus = status.Status
 		}
@@ -153,6 +156,10 @@ func (s *Client) checkTargetName(ctx context.Context, j *domain.Job) error {
 }
 
 func (s *Client) pushSource(ctx context.Context, j *domain.Job, work, source string) error {
+	ctx, err := s.gitContext(ctx, j.Profile, work)
+	if err != nil {
+		return err
+	}
 	var credentials struct {
 		Data struct {
 			Repo  string `json:"repository_url"`

@@ -73,6 +73,17 @@ export default function App() {
     setSelected(account.name)
   }, [])
 
+  const removeAccount = useCallback((name) => {
+    const remaining = cli.profiles.filter((profile) => profile.name !== name)
+    setCLI((current) => ({ ...current, profiles: current.profiles.filter((profile) => profile.name !== name) }))
+    // 删除选中账号后切换到剩余账号，最后一个删除后清空选择。
+    setSelected((current) => current === name ? remaining.find((profile) => profile.active)?.name || remaining[0]?.name || '' : current)
+    if (entered === name) {
+      sessionStorage.removeItem('miaoda-profile')
+      setEntered('')
+    }
+  }, [cli, entered])
+
   useEffect(() => { void refreshEnvironment() }, [refreshEnvironment])
   // 环境通过后再读取账号，避免缺少 CLI 时触发登录命令。
   useEffect(() => {
@@ -152,7 +163,7 @@ export default function App() {
             <Workspace key={entered + ':' + page} profile={account} page={page} onAccount={switchAccount} />
           ) : (
             <AccountSetup cli={cli} selected={selected} setSelected={setSelected} checking={checking}
-              error={error} refresh={refresh} onConfirmAccount={applyConfirmedProfile} onEnter={enter} />
+              error={error} refresh={refresh} onConfirmAccount={applyConfirmedProfile} onRemoveAccount={removeAccount} onEnter={enter} />
           )}
         </main>
       </div>
@@ -160,12 +171,15 @@ export default function App() {
   )
 }
 
-function AccountSetup({ cli, selected, setSelected, checking, error, refresh, onConfirmAccount, onEnter }) {
+function AccountSetup({ cli, selected, setSelected, checking, error, refresh, onConfirmAccount, onRemoveAccount, onEnter }) {
   const [auth, setAuth] = useState(null)
   const [authorizing, setAuthorizing] = useState(false)
   const [refreshingQR, setRefreshingQR] = useState(false)
   const [authError, setAuthError] = useState('')
   const [tenantBusy, setTenantBusy] = useState(false)
+  const [deleting, setDeleting] = useState('')
+  const [deleteError, setDeleteError] = useState('')
+  const [deleteMessage, setDeleteMessage] = useState('')
   const profile = cli?.profiles.find(({ name }) => name === selected)
   const { id: authID, status: authStatus, profile: authProfile } = auth || {}
 
@@ -212,17 +226,27 @@ function AccountSetup({ cli, selected, setSelected, checking, error, refresh, on
     })
   }, [authID, authStatus, authProfile, refreshingQR, refresh, onConfirmAccount, onEnter])
 
-  async function beginAuthorization() {
+  const beginAuthorization = useCallback(async (profileName) => {
     setAuthError('')
     setAuthorizing(true)
     try {
-      setAuth({ ...await api('auth', { data: { profile: selected } }), profile: selected })
+      setAuth({ ...await api('auth', { data: { profile: profileName } }), profile: profileName })
     } catch (err) {
       setAuthError(err.message)
     } finally {
       setAuthorizing(false)
     }
-  }
+  }, [])
+
+  const connectTenant = useCallback((account) => {
+    onConfirmAccount(account)
+    // 新租户配置完成后自动登录，已有有效登录直接进入工作台。
+    if (profileReady(account)) {
+      onEnter(account.name)
+    } else {
+      void beginAuthorization(account.name)
+    }
+  }, [beginAuthorization, onConfirmAccount, onEnter])
 
   async function refreshAuthorizationQR() {
     setAuthError('')
@@ -246,6 +270,30 @@ function AccountSetup({ cli, selected, setSelected, checking, error, refresh, on
     }
   }
 
+  async function deleteAccount(item) {
+    // 确认本机配置和凭据的删除范围。
+    if (!window.confirm(`删除账号「${item.name}」？\n将移除本机的账号配置和登录凭据，之后可重新添加。不会删除飞书账号或妙搭应用。`)) return
+    setDeleting(item.name)
+    setDeleteError('')
+    setDeleteMessage('')
+    try {
+      await api('profiles/' + encodeURIComponent(item.name), { method: 'DELETE' })
+      onRemoveAccount(item.name)
+      // 清理对应二维码，避免删除后的旧授权状态残留。
+      if (auth?.profile === item.name) {
+        setAuth(null)
+        setAuthError('')
+      }
+      setDeleteMessage(`已删除账号「${item.name}」。`)
+      await refresh()
+    } catch (err) {
+      setDeleteError(err.message)
+    } finally {
+      setDeleting('')
+    }
+  }
+
+  const accountBusy = checking || authorizing || refreshingQR || tenantBusy || !!deleting
   // 读取失败不能视为首次使用，避免误创建配置。
   const requiresSetup = cli?.installed && !cli.message && !cli.profiles.length
   return (
@@ -276,23 +324,31 @@ function AccountSetup({ cli, selected, setSelected, checking, error, refresh, on
         </div>
         <div className="setup-panel">
           <TenantSetup installed={cli?.installed} firstRun={requiresSetup}
-            disabled={checking || !!error || !!cli?.message || authorizing || !!auth}
-            refresh={refresh} setSelected={setSelected} onConfirmAccount={onConfirmAccount} onBusyChange={setTenantBusy} />
+            disabled={accountBusy || !!error || !!cli?.message || !!auth}
+            refresh={refresh} onConnectAccount={connectTenant} onBusyChange={setTenantBusy} />
           {!!cli?.profiles.length && (
             <div className="account-list" role="radiogroup" aria-label="租户账号">
               {cli.profiles.map((item) => (
-                <label className="account-row" key={item.name}>
-                  <input type="radio" name="profile" value={item.name} checked={selected === item.name}
-                    disabled={authorizing || refreshingQR || tenantBusy} onChange={() => { setSelected(item.name); setAuth(null); setAuthError('') }} />
-                  <span className="avatar" aria-hidden="true">{(item.user || item.name).slice(0, 1)}</span>
-                  <span className="account-info"><strong>{item.name}</strong><small>{item.user || (item.brand === 'lark' ? 'Lark' : '飞书')}</small></span>
-                  <span className={'pill ' + (profileReady(item) ? 'success' : 'pending')}>
-                    {profileReady(item) ? '已登录' : item.error ? '凭据异常' : '待登录'}
-                  </span>
-                </label>
+                <div className="account-row" key={item.name}>
+                  <label className="account-choice">
+                    <input type="radio" name="profile" value={item.name} checked={selected === item.name}
+                      disabled={accountBusy} onChange={() => { setSelected(item.name); setAuth(null); setAuthError('') }} />
+                    <span className="avatar" aria-hidden="true">{(item.user || item.name).slice(0, 1)}</span>
+                    <span className="account-info"><strong>{item.name}</strong><small>{item.user || (item.brand === 'lark' ? 'Lark' : '飞书')}</small></span>
+                    <span className={'pill ' + (profileReady(item) ? 'success' : 'pending')}>
+                      {profileReady(item) ? '已登录' : item.error ? '凭据异常' : '待登录'}
+                    </span>
+                  </label>
+                  <button className="button danger account-delete" aria-label={'删除账号 ' + item.name}
+                    disabled={accountBusy || authStatus === 'pending'} onClick={() => deleteAccount(item)}>
+                    {deleting === item.name ? '正在删除…' : '删除'}
+                  </button>
+                </div>
               ))}
             </div>
           )}
+          {deleteError && <p className="notice danger" role="alert">{deleteError}</p>}
+          {deleteMessage && <p className="notice info" role="status">{deleteMessage}</p>}
           {authError && <p className="notice danger" role="alert">{authError}</p>}
           {auth && (
             <div className="auth-details" role="status">
@@ -313,13 +369,13 @@ function AccountSetup({ cli, selected, setSelected, checking, error, refresh, on
           )}
           {profile && <div className="button-row">
             {profileReady(profile) ? (
-              <button className="button primary" disabled={checking || tenantBusy} onClick={() => onEnter(selected)}>进入工作台</button>
+              <button className="button primary" disabled={accountBusy} onClick={() => onEnter(selected)}>进入工作台</button>
             ) : !auth && (
-              <button className="button primary" disabled={checking || authorizing || tenantBusy || profile.error?.subtype === 'storage'}
-                onClick={beginAuthorization}>{authorizing ? '正在发起…' : '登录飞书'}</button>
+              <button className="button primary" disabled={accountBusy || profile.error?.subtype === 'storage'}
+                onClick={() => beginAuthorization(selected)}>{authorizing ? '正在发起…' : '登录飞书'}</button>
             )}
-            {profileReady(profile) && !auth && <button className="button secondary" disabled={authorizing || tenantBusy}
-              onClick={beginAuthorization}>{authorizing ? '正在发起…' : '重新授权'}</button>}
+            {profileReady(profile) && !auth && <button className="button secondary" disabled={accountBusy}
+              onClick={() => beginAuthorization(selected)}>{authorizing ? '正在发起…' : '重新授权'}</button>}
           </div>}
         </div>
       </div>

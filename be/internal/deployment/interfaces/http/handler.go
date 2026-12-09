@@ -59,6 +59,18 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, status, authorization)
 }
 
+func (h *Handler) removeProfile(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	defer cancel()
+	status, err := h.service.RemoveProfile(ctx, r.PathValue("name"))
+	// 删除失败保留账号，并向页面返回可操作的提示。
+	if err != nil {
+		failJSON(w, status, err)
+		return
+	}
+	writeJSON(w, status, map[string]string{"name": r.PathValue("name")})
+}
+
 func (h *Handler) loginStatus(w http.ResponseWriter, r *http.Request) {
 	authorization, err := h.service.Auth.Status(r.PathValue("id"), r.URL.Query().Get("profile"))
 	if err != nil {
@@ -227,6 +239,15 @@ func (h *Handler) previewOverwrite(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) retryDeploy(w http.ResponseWriter, r *http.Request) {
 	job, status, err := h.service.RetryDeploy(r.Context(), r.PathValue("id"), r.URL.Query().Get("profile"))
+	if err != nil {
+		failJSON(w, status, err)
+		return
+	}
+	writeJSON(w, status, job)
+}
+
+func (h *Handler) repackage(w http.ResponseWriter, r *http.Request) {
+	job, status, err := h.service.Repackage(r.Context(), r.PathValue("id"), r.URL.Query().Get("profile"))
 	if err != nil {
 		failJSON(w, status, err)
 		return

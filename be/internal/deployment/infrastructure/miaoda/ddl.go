@@ -18,6 +18,7 @@ import (
 
 	"app-deployment-platform/internal/deployment/domain"
 	"app-deployment-platform/internal/deployment/infrastructure/larkcli"
+	"app-deployment-platform/internal/diagnostics"
 )
 
 // DDL 按阶段执行，同阶段最多三个文件并发提交。
@@ -114,6 +115,7 @@ func (s *Client) runDDL(ctx context.Context, j *domain.Job, source, work string)
 	}
 	log.Printf("[ddl] started job_id=%s target_id=%s files=%d concurrency=%d",
 		j.ID, j.TargetID, len(units), ddlConcurrency)
+	diagnostics.Record(ctx, "info", "DDL 开始：%d 个文件；并发 %d", len(units), ddlConcurrency)
 	earlyStatements, earlySet := collectPreTableDDL(units)
 	// 探测目标库 workspace 后缀，用于改写角色与 schema 名
 	suffix := ""
@@ -156,6 +158,7 @@ func (s *Client) runDDL(ctx context.Context, j *domain.Job, source, work string)
 		}
 		stageStarted := time.Now()
 		log.Printf("[ddl] phase_started job_id=%s phase=%s files=%d", j.ID, phase, end-start)
+		diagnostics.Record(ctx, "info", "DDL 阶段开始：%s；%d 个文件", phase, end-start)
 		// 任一文件失败时取消同阶段请求，禁止进入后续阶段。
 		if err := runDDLStage(ctx, units[start:end], func(ctx context.Context, unit ddlUnit) error {
 			return s.runDDLUnit(ctx, j, unit, suffix, earlySet, work)
@@ -164,6 +167,7 @@ func (s *Client) runDDL(ctx context.Context, j *domain.Job, source, work string)
 		}
 		log.Printf("[ddl] phase_finished job_id=%s phase=%s status=success duration_ms=%d",
 			j.ID, phase, time.Since(stageStarted).Milliseconds())
+		diagnostics.Record(ctx, "info", "DDL 阶段完成：%s；耗时 %d ms", phase, time.Since(stageStarted).Milliseconds())
 		start = end
 	}
 	log.Printf("[ddl] finished job_id=%s target_id=%s status=success duration_ms=%d",
@@ -273,16 +277,19 @@ func (s *Client) runDDLUnit(
 		return nil
 	}
 	fileStarted := time.Now()
+	diagnostics.Record(ctx, "info", "DDL 文件开始：%s；%d 条语句；跳过 %d 条", unit.name, len(statements), skipped)
 	log.Printf("[ddl] file_started job_id=%s file=%q statements=%d existing_skipped=%d",
 		j.ID, unit.name, len(statements), skipped)
 	// 一个文件合并为一次请求，等待请求完成。
 	if _, err := s.sparkSQL(ctx, j.Profile, j.TargetID, "dev", strings.Join(statements, "\n"), work); err != nil {
+		diagnostics.Record(ctx, "error", "DDL 文件失败：%s；%v", unit.name, err)
 		log.Printf("[ddl] file_finished job_id=%s file=%q status=failed duration_ms=%d error=%q",
 			j.ID, unit.name, time.Since(fileStarted).Milliseconds(), err)
 		return fmt.Errorf("DDL 执行失败（%s）。%w", unit.name, err)
 	}
 	log.Printf("[ddl] file_finished job_id=%s file=%q status=success duration_ms=%d",
 		j.ID, unit.name, time.Since(fileStarted).Milliseconds())
+	diagnostics.Record(ctx, "info", "DDL 文件完成：%s；耗时 %d ms", unit.name, time.Since(fileStarted).Milliseconds())
 	return nil
 }
 
@@ -825,10 +832,14 @@ func (s *Client) sparkSQL(
 	}
 	defer func() {
 		if resultErr != nil {
+			diagnostics.Record(ctx, "error", "SQL %s 失败；环境 %s；耗时 %d ms；%v",
+				operation, env, time.Since(started).Milliseconds(), resultErr)
 			log.Printf("[ddl] sql operation=%s target_id=%s env=%s status=failed duration_ms=%d error=%q",
 				operation, appID, env, time.Since(started).Milliseconds(), resultErr)
 			return
 		}
+		diagnostics.Record(ctx, "info", "SQL %s 完成；环境 %s；耗时 %d ms；%d 行",
+			operation, env, time.Since(started).Milliseconds(), len(rows))
 		log.Printf("[ddl] sql operation=%s target_id=%s env=%s status=success duration_ms=%d rows=%d",
 			operation, appID, env, time.Since(started).Milliseconds(), len(rows))
 	}()
@@ -862,6 +873,10 @@ func (s *Client) sparkSQL(
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	output, runErr := cmd.Output()
+	if runErr != nil {
+		diagnostics.Output(ctx, "SQL 错误输出", stderr.Bytes())
+		diagnostics.Output(ctx, "SQL 标准输出", output)
+	}
 	if ctx.Err() != nil {
 		return nil, errors.New("SQL 请求超时或已中断")
 	}

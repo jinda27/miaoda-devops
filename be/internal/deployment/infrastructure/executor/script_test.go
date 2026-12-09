@@ -35,3 +35,33 @@ func TestRunCapturesFailureDetails(t *testing.T) {
 		t.Fatalf("structured failure was not saved: %#v", job.Failure)
 	}
 }
+
+func TestRunCapturesTableFailureWithoutLeakingSecrets(t *testing.T) {
+	script := "printf '%s\\n' '== Step 3/5 生成 docs/agent_assemble 产物 ==' '表结构查询失败：ai_case（3 次尝试）：HTTP 503 token=private Bearer credential' '并行查询表结构失败（部分表 detail 未取到）' '✗ 生成拆分 DDL 失败'; exit 1"
+	err := NewRunner().Run(context.Background(), t.TempDir(), os.Environ(), func(string) {}, "sh", "-c", script)
+	var failure *ScriptFailure
+	if !errors.As(err, &failure) || failure.Step != "导出部署配置" {
+		t.Fatalf("unexpected failure: %#v", err)
+	}
+	if !strings.Contains(failure.Reason, "ai_case") || !strings.Contains(failure.Reason, "HTTP 503") {
+		t.Fatalf("missing table failure: %#v", failure)
+	}
+	// 失败摘要和详情均不能包含凭据。
+	for _, secret := range []string{"private", "credential"} {
+		if strings.Contains(failure.Reason+strings.Join(failure.Details, "\n"), secret) {
+			t.Fatalf("failure contains secret: %#v", failure)
+		}
+	}
+}
+
+func TestRunCapturesFinalLineWithoutNewline(t *testing.T) {
+	err := NewRunner().Run(context.Background(), t.TempDir(), os.Environ(), func(string) {},
+		"sh", "-c", "printf 'fatal: signing failed password=hidden'; exit 1")
+	var failure *ScriptFailure
+	if !errors.As(err, &failure) || !strings.Contains(strings.Join(failure.Details, "\n"), "signing failed") {
+		t.Fatalf("final output was discarded: %v", err)
+	}
+	if strings.Contains(strings.Join(failure.Details, "\n"), "hidden") {
+		t.Fatal("final output exposed a secret")
+	}
+}

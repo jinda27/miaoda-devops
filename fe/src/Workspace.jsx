@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, apiURL } from './api.js'
 import { executionDuration, queueDuration, formatDuration, recordedDuration } from './timing.js'
+import StepLogDialog from './StepLogDialog.jsx'
 
 const appTypes = { full_stack: '全栈应用', frontend: '前端应用', html: '创意应用' }
 const statuses = {
@@ -61,6 +62,7 @@ export default function Workspace({ profile, page, onAccount }) {
   const [error, setError] = useState('')
   const [pollError, setPollError] = useState('')
   const [retrying, setRetrying] = useState(false)
+  const [repackagingID, setRepackagingID] = useState('')
   const [revision, setRevision] = useState(0)
   const retryingRef = useRef(false)
   const isPackage = page === 'package'
@@ -127,6 +129,21 @@ export default function Workspace({ profile, page, onAccount }) {
     }
   }
 
+  async function repackage(job) {
+    setError('')
+    setRepackagingID(job.id)
+    try {
+      const created = await api('jobs/' + job.id + '/repackage', {
+        params: { profile: profile.name }, data: {},
+      })
+      showJob(created)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setRepackagingID('')
+    }
+  }
+
   return (
     <section className="workspace">
       <div className="page-heading">
@@ -145,7 +162,7 @@ export default function Workspace({ profile, page, onAccount }) {
               <ul className="history-list">
                 {jobs.map((job) => (
                   <li key={job.id} className={currentID === job.id ? 'selected-job' : undefined}>
-                    <button type="button" onClick={() => selectJob(job.id)}>
+                    <button type="button" className="history-select" onClick={() => selectJob(job.id)}>
                       <span className="history-name">{job.name}</span>
                       <time dateTime={job.createdAt}>{formatTime(job.createdAt)}</time>
                       <span className="history-duration" title="累计执行耗时，不含排队">
@@ -153,14 +170,21 @@ export default function Workspace({ profile, page, onAccount }) {
                       </span>
                       <Status status={job.status} />
                     </button>
-                    <PackageDownload job={job} className="button secondary history-download" />
+                    <PackageDownload job={job} className="button secondary history-action" />
+                    {isPackage && job.status === 'failed' && (
+                      <button type="button" className="button secondary history-action"
+                        disabled={!!repackagingID} onClick={() => repackage(job)}>
+                        {repackagingID === job.id ? '正在创建…' : '重新打包'}
+                      </button>
+                    )}
                   </li>
                 ))}
               </ul>
             )}
           </section>
         </div>
-        {current && <JobProgress job={current} onRetry={retry} retrying={retrying} onClose={() => selectJob('')} />}
+        {current && <JobProgress key={current.id} job={current} onRetry={retry} retrying={retrying}
+          onRepackage={repackage} repackaging={repackagingID === current.id} onClose={() => selectJob('')} />}
       </div>
     </section>
   )
@@ -647,9 +671,10 @@ function ProductionLink({ url }) {
   )
 }
 
-function JobProgress({ job, onRetry, retrying, onClose }) {
+export function JobProgress({ job, onRetry, retrying, onRepackage, repackaging, onClose }) {
   const active = job.status === 'running' || job.status === 'queued'
   const [now, setNow] = useState(Date.now)
+  const [logStep, setLogStep] = useState(null)
   useEffect(() => {
     // 仅活动任务更新本地时钟，不增加接口轮询。
     if (!active) return
@@ -698,7 +723,13 @@ function JobProgress({ job, onRetry, retrying, onClose }) {
           <ProductionLink key={job.id + ':' + (job.onlineUrl || '')} url={job.onlineUrl} />
         )}
         {job.resumeFrom && !failed && <p className="resume-status">断点续跑：从“{job.resumeFrom}”继续</p>}
-        {message && <p className={'notice ' + (failed ? 'danger' : 'info')} role={failed ? 'alert' : 'status'}>{message}</p>}
+        {message && <div className={'notice progress-message ' + (failed ? 'danger' : 'info')} role={failed ? 'alert' : 'status'}>
+          <span>{message}</span>
+          {failed && <button type="button" className="text-button" onClick={() => setLogStep(
+            job.steps.find(({ status }) => status === 'failed')
+              || job.steps.find(({ label }) => label === failedStep) || job.steps[0],
+          )}>查看异常日志</button>}
+        </div>}
         <ol className="step-list">
           {job.steps.map((step, index) => (
             <li key={step.key}>
@@ -710,7 +741,13 @@ function JobProgress({ job, onRetry, retrying, onClose }) {
                   <small>{Math.min(100, durations[index] / totalDuration * 100).toFixed(1)}%</small>
                 )}
               </span>
-              <Status status={step.status} />
+              {step.status === 'failed' || step.status === 'warning' ? (
+                <button type="button" className={'step-log-button ' + step.status}
+                  aria-label={`查看“${step.label}”异常日志`} aria-haspopup="dialog"
+                  onClick={() => setLogStep(step)}>
+                  <Status status={step.status} /><small>查看日志</small>
+                </button>
+              ) : <Status status={step.status} />}
             </li>
           ))}
         </ol>
@@ -720,11 +757,17 @@ function JobProgress({ job, onRetry, retrying, onClose }) {
             <a className="button primary" href={job.onlineUrl} target="_blank" rel="noreferrer">打开生产环境</a>
           )}
           {targetURL && <a className="button secondary" href={targetURL} target="_blank" rel="noreferrer">打开妙搭后台</a>}
+          {job.kind === 'package' && failed && (
+            <button className="button primary" disabled={repackaging} onClick={() => onRepackage(job)}>
+              {repackaging ? '正在创建…' : '重新打包'}
+            </button>
+          )}
           {job.kind === 'deploy' && failed && <button className="button secondary" disabled={retrying} onClick={onRetry}>
             {retrying ? '正在继续…' : retryStep ? `从“${retryStep}”继续` : '继续部署'}
           </button>}
         </div>
       </div>
+      {logStep && <StepLogDialog key={job.id + ':' + logStep.key} job={job} step={logStep} onClose={() => setLogStep(null)} />}
     </aside>
   )
 }

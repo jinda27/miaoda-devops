@@ -8,3 +8,5 @@
 /.history/
 /.uploads/
 /miaoda-devops-offline-*.zip
+**/__pycache__/
+*.pyc

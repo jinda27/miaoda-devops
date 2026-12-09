@@ -66,7 +66,7 @@ func LocalOnly(next http.Handler) http.Handler {
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			recorder.Header().Set("X-Content-Type-Options", "nosniff")
 			recorder.Header().Set("Cache-Control", "no-store")
-			if r.Method == http.MethodPost && r.Header.Get("X-Platform-Request") != "1" {
+			if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Header.Get("X-Platform-Request") != "1" {
 				failJSON(recorder, 403, errors.New("请从平台页面操作"))
 				return
 			}
@@ -76,8 +76,21 @@ func LocalOnly(next http.Handler) http.Handler {
 }
 
 func shouldLogRequest(method, path string, status int) bool {
-	// 异常轮询仍需保留以便排查。
-	return method != http.MethodGet || (path != "/api/jobs" && path != "/api/environment/install") || status >= http.StatusBadRequest
+	// 所有写操作及异常响应继续记录。
+	if method != http.MethodGet || status >= http.StatusBadRequest {
+		return true
+	}
+	switch path {
+	case "/api/health", "/api/jobs", "/api/environment/install", "/api/tenants":
+		return false
+	}
+	// 成功的任务状态轮询静默，下载等子路径仍记录。
+	for _, prefix := range []string{"/api/jobs/", "/api/auth/", "/api/tenants/"} {
+		if strings.HasPrefix(path, prefix) && !strings.Contains(strings.TrimPrefix(path, prefix), "/") {
+			return false
+		}
+	}
+	return true
 }
 
 func fmtRequestID(sequence uint64) string {

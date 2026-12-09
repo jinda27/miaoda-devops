@@ -11,20 +11,23 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"app-deployment-platform/internal/deployment/domain"
 	gitinfra "app-deployment-platform/internal/deployment/infrastructure/git"
 	"app-deployment-platform/internal/deployment/infrastructure/larkcli"
+	"app-deployment-platform/internal/diagnostics"
 )
 
 const Branch = "sprint/default"
 
 type Client struct {
-	Root string
-	Lark *larkcli.Client
-	Jobs domain.JobRepository
-	Git  *gitinfra.Repository
+	Root   string
+	Lark   *larkcli.Client
+	Jobs   domain.JobRepository
+	Git    *gitinfra.Repository
+	traces sync.Map
 }
 
 type AppList struct {
@@ -48,8 +51,8 @@ func (result AppList) NextCursor() string {
 	return result.Token
 }
 
-func (c *Client) ListApps(ctx context.Context, profile, keyword, cursor, appType string) (AppList, error) {
-	args := []string{"apps", "+list", "--as", "user", "--ownership", "all", "--page-size", "20", "--json"}
+func (c *Client) listAppsByOwnership(ctx context.Context, profile, keyword, cursor, appType, ownership string) (AppList, error) {
+	args := []string{"apps", "+list", "--as", "user", "--ownership", ownership, "--page-size", "20", "--json"}
 	if appType != "" {
 		args = append(args, "--app-type="+appType)
 	}
@@ -73,7 +76,9 @@ func (c *Client) SetStep(job *domain.Job, key, status, detail string) {
 			continue
 		}
 		now := time.Now()
+		detail = diagnostics.Sanitize(detail)
 		job.Steps[i].SetStatus(status, detail, now)
+		c.recordStep(job, key, status, detail)
 		log.Printf("[step] job_id=%s key=%q status=%s duration_ms=%d detail=%q",
 			job.ID, key, status, job.Steps[i].ExecutionDuration(now), clipText(detail, 300))
 		if err := c.Jobs.Save(job); err != nil {
@@ -91,13 +96,18 @@ func (c *Client) Request(
 	dest any,
 ) (requestErr error) {
 	started := time.Now()
+	diagnostics.Record(ctx, "info", "妙搭接口开始：%s %s", method, path)
 	responseBytes := 0
 	defer func() {
 		if requestErr != nil {
+			diagnostics.Record(ctx, "error", "妙搭接口失败：%s %s；耗时 %d ms；%v",
+				method, path, time.Since(started).Milliseconds(), requestErr)
 			log.Printf("[miaoda] request method=%s path=%q status=failed duration_ms=%d response_bytes=%d error=%q",
-				method, path, time.Since(started).Milliseconds(), responseBytes, requestErr)
+				method, path, time.Since(started).Milliseconds(), responseBytes, diagnostics.Sanitize(requestErr.Error()))
 			return
 		}
+		diagnostics.Record(ctx, "info", "妙搭接口完成：%s %s；耗时 %d ms；响应 %d 字节",
+			method, path, time.Since(started).Milliseconds(), responseBytes)
 		log.Printf("[miaoda] request method=%s path=%q status=success duration_ms=%d response_bytes=%d",
 			method, path, time.Since(started).Milliseconds(), responseBytes)
 	}()
@@ -147,6 +157,10 @@ func (c *Client) Request(
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	stdout, runErr := cmd.Output()
+	if runErr != nil {
+		diagnostics.Output(ctx, "接口错误输出", stderr.Bytes())
+		diagnostics.Output(ctx, "接口标准输出", stdout)
+	}
 	if ctx.Err() != nil {
 		return errors.New("妙搭接口请求超时或已中断")
 	}
@@ -183,23 +197,26 @@ func (c *Client) Request(
 		if message == "" {
 			message = string(raw)
 		}
-		return errors.New("无法解析妙搭接口返回：" + clipText(message, 600))
+		diagnostics.Record(ctx, "error", "接口响应无法解析：%s", message)
+		return errors.New("无法解析妙搭接口返回：" + clipText(diagnostics.Sanitize(message), 600))
 	}
 	// 解析 lark-cli 包装层错误。
 	if envelope.OK != nil && !*envelope.OK {
+		diagnostics.Output(ctx, "接口失败响应", raw)
 		message := "妙搭接口返回失败"
 		if envelope.Error != nil && envelope.Error.Message != "" {
 			message = envelope.Error.Message
 		}
-		return errors.New(message)
+		return errors.New(diagnostics.Sanitize(message))
 	}
 	// 解析开放平台裸响应错误。
 	if code := strings.Trim(strings.TrimSpace(string(envelope.Code)), `"`); code != "" && code != "0" && code != "null" {
+		diagnostics.Output(ctx, "接口失败响应", raw)
 		message := strings.TrimSpace(envelope.Msg)
 		if message == "" {
 			message = "妙搭接口返回错误码 " + code
 		}
-		return errors.New(message)
+		return errors.New(diagnostics.Sanitize(message))
 	}
 	if runErr != nil {
 		return apiCommandError(runErr, stderr.Bytes(), raw)
@@ -219,7 +236,7 @@ func apiCommandError(runErr error, stderr, stdout []byte) error {
 		detail = bytes.TrimSpace(stdout)
 	}
 	if len(detail) > 0 {
-		return fmt.Errorf("飞书 CLI 执行失败：%s（%w）", clipText(string(detail), 600), runErr)
+		return fmt.Errorf("飞书 CLI 执行失败：%s（%w）", clipText(diagnostics.Sanitize(string(detail)), 600), runErr)
 	}
 	return fmt.Errorf("飞书 CLI 执行失败：%w", runErr)
 }

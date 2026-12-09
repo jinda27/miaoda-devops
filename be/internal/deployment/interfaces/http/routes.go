@@ -13,6 +13,7 @@ func RegisterRoutes(mux *http.ServeMux, service *application.Service, environmen
 	handler := NewHandler(service, identity)
 	mux.HandleFunc("GET /api/health", handler.health)
 	mux.HandleFunc("GET /api/cli", handler.cliStatus)
+	mux.HandleFunc("DELETE /api/profiles/{name}", handler.removeProfile)
 	mux.HandleFunc("POST /api/tenants", handler.createTenant)
 	mux.HandleFunc("POST /api/tenants/initialize", handler.initializeTenant)
 	mux.HandleFunc("GET /api/tenants", handler.currentTenant)
@@ -30,6 +31,7 @@ func RegisterRoutes(mux *http.ServeMux, service *application.Service, environmen
 	mux.HandleFunc("POST /api/deploy/overwrite-preview", handler.previewOverwrite)
 	mux.HandleFunc("GET /api/jobs/{id}", handler.jobDetail)
 	mux.HandleFunc("POST /api/jobs/{id}/retry", handler.retryDeploy)
+	mux.HandleFunc("POST /api/jobs/{id}/repackage", handler.repackage)
 	mux.HandleFunc("GET /api/jobs/{id}/download", handler.download)
 	mux.HandleFunc("GET /api/", http.NotFound)
 }

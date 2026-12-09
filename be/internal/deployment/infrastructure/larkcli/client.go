@@ -12,6 +12,9 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"app-deployment-platform/internal/deployment/domain"
+	"app-deployment-platform/internal/diagnostics"
 )
 
 type Profile struct {
@@ -54,6 +57,13 @@ func (e *CLIError) Error() string {
 		}
 		return "飞书 CLI 请求失败，请检查账号权限、网络和应用状态。"
 	}
+}
+
+func (e *CLIError) FailureInfo() domain.FailureInfo {
+	return domain.FailureInfo{Summary: e.Error(), Details: []string{
+		fmt.Sprintf("类型：%s；子类型：%s；错误码：%d", e.Type, e.Subtype, e.Code),
+		e.Message, e.Hint,
+	}}
 }
 
 type Client struct {
@@ -113,15 +123,26 @@ func (c *Client) Binary() (string, error) {
 func (c *Client) Run(ctx context.Context, dir, profile string, dest any, args ...string) (resultErr error) {
 	started := time.Now()
 	operation := commandOperation(args)
+	if operation != "profile list" {
+		diagnostics.Record(ctx, "info", "飞书 CLI 开始：%s", operation)
+	}
 	outputBytes := 0
 	defer func() {
 		if resultErr != nil {
+			diagnostics.Record(ctx, "error", "飞书 CLI 失败：%s；耗时 %d ms；%v",
+				operation, time.Since(started).Milliseconds(), resultErr)
 			log.Printf("[lark-cli] finished operation=%q profile=%q status=failed duration_ms=%d output_bytes=%d error=%q",
-				operation, profile, time.Since(started).Milliseconds(), outputBytes, resultErr)
+				operation, profile, time.Since(started).Milliseconds(), outputBytes, diagnostics.Sanitize(resultErr.Error()))
+			return
+		}
+		// 高频账号状态检查只记录失败，避免等待授权时持续刷屏。
+		if operation == "profile list" {
 			return
 		}
 		log.Printf("[lark-cli] finished operation=%q profile=%q status=success duration_ms=%d output_bytes=%d",
 			operation, profile, time.Since(started).Milliseconds(), outputBytes)
+		diagnostics.Record(ctx, "info", "飞书 CLI 完成：%s；耗时 %d ms；输出 %d 字节",
+			operation, time.Since(started).Milliseconds(), outputBytes)
 	}()
 
 	binary, err := c.Binary()
@@ -138,6 +159,10 @@ func (c *Client) Run(ctx context.Context, dir, profile string, dest any, args ..
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	output, runErr := cmd.Output()
+	if runErr != nil {
+		diagnostics.Output(ctx, "CLI 错误输出", stderr.Bytes())
+		diagnostics.Output(ctx, "CLI 标准输出", output)
+	}
 	outputBytes = len(output) + stderr.Len()
 	if ctx.Err() != nil {
 		return errors.New("飞书 CLI 请求超时或已中断")
@@ -151,19 +176,25 @@ func (c *Client) Run(ctx context.Context, dir, profile string, dest any, args ..
 		}
 		if json.Unmarshal(raw, &envelope) == nil {
 			if envelope.Error != nil {
+				diagnostics.Record(ctx, "error", "CLI 错误：类型 %s；子类型 %s；错误码 %d；%s；%s",
+					envelope.Error.Type, envelope.Error.Subtype, envelope.Error.Code, envelope.Error.Message, envelope.Error.Hint)
 				return envelope.Error
 			}
 			if envelope.Code != 0 || (envelope.OK != nil && !*envelope.OK) {
+				diagnostics.Output(ctx, "CLI 失败响应", raw)
 				return errors.New("飞书 CLI 请求失败，请检查账号权限和应用状态")
 			}
 		}
 	}
 	if runErr != nil {
-		command := ""
-		if len(args) > 0 {
-			command = args[0]
+		detail := strings.TrimSpace(stderr.String())
+		if detail == "" {
+			detail = strings.TrimSpace(string(output))
 		}
-		return fmt.Errorf("飞书 CLI 执行失败（%s）", command)
+		if detail != "" {
+			return fmt.Errorf("飞书 CLI 执行失败（%s）：%s（%w）", operation, diagnostics.Sanitize(detail), runErr)
+		}
+		return fmt.Errorf("飞书 CLI 执行失败（%s）：%w", operation, runErr)
 	}
 	if dest != nil && json.Unmarshal(output, dest) != nil {
 		return errors.New("无法解析飞书 CLI 返回，请确认 CLI 版本支持该命令")

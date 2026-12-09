@@ -11,11 +11,12 @@ import (
 )
 
 func (s *Service) RetryDeploy(ctx context.Context, id, profile string) (domain.Job, int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// 账号校验和重试入队保持原子性，避免与删除交错。
 	if _, err := s.Lark.SelectProfile(ctx, profile, true); err != nil {
 		return domain.Job{}, 401, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	job, err := s.Jobs.Get(id, profile)
 	if err != nil || job.Kind != "deploy" || job.Status != domain.JobFailed {
 		return domain.Job{}, 409, errors.New("当前任务无法重新部署")
@@ -43,4 +44,18 @@ func (s *Service) RetryDeploy(ctx context.Context, id, profile string) (domain.J
 		job.ID, job.Profile, job.ResumeFrom, job.TargetID)
 	go s.runJob(job)
 	return job, 202, nil
+}
+
+func (s *Service) Repackage(ctx context.Context, id, profile string) (domain.Job, int, error) {
+	previous, err := s.Jobs.Get(id, profile)
+	// 仅失败的打包任务允许重新完整执行。
+	if err != nil || previous.Kind != "package" || previous.Status != domain.JobFailed {
+		return domain.Job{}, 409, errors.New("当前任务无法重新打包")
+	}
+	if !domain.AppIDPattern.MatchString(previous.Source.ID) {
+		return domain.Job{}, 409, errors.New("原任务缺少应用信息，无法重新打包")
+	}
+	log.Printf("[job] repackage_requested previous_job_id=%s profile=%q source_app_id=%s",
+		previous.ID, previous.Profile, previous.Source.ID)
+	return s.StartPackage(ctx, profile, previous.Source.ID)
 }

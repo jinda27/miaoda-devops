@@ -12,6 +12,7 @@ import (
 
 	"app-deployment-platform/internal/deployment/domain"
 	"app-deployment-platform/internal/deployment/infrastructure/artifact"
+	"app-deployment-platform/internal/deployment/infrastructure/miaoda"
 	"app-deployment-platform/internal/deployment/infrastructure/persistence"
 )
 
@@ -115,7 +116,7 @@ func (s *Service) packageJob(ctx context.Context, job *domain.Job) error {
 		if err != nil {
 			return err
 		}
-		env, err := s.Lark.ScopedEnvironment(work, job.Profile)
+		env, err := s.Lark.PackagingEnvironment(work, job.Profile, miaoda.Branch)
 		if err != nil {
 			return err
 		}
@@ -140,8 +141,7 @@ func (s *Service) packageJob(ctx context.Context, job *domain.Job) error {
 		s.Miaoda.SetStep(job, source, domain.StepSuccess, "")
 		s.Miaoda.SetStep(job, config, domain.StepSuccess, "")
 	} else {
-		if err := s.Lark.Run(ctx, work, job.Profile, nil,
-			"apps", "+export", "--app-id", app.ID, "--output", "source.zip", "--as", "user"); err != nil {
+		if err := s.exportDevelopmentSource(ctx, work, job.Profile, app.ID, rawArchive); err != nil {
 			return err
 		}
 		s.Miaoda.SetStep(job, source, domain.StepSuccess, "")

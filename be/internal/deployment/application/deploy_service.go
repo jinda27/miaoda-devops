@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 	"app-deployment-platform/internal/deployment/infrastructure/larkcli"
 	"app-deployment-platform/internal/deployment/infrastructure/miaoda"
 	"app-deployment-platform/internal/deployment/infrastructure/persistence"
+	"app-deployment-platform/internal/diagnostics"
 )
 
 type Service struct {
@@ -86,6 +88,10 @@ func (s *Service) ListJobs(kind, profile string) ([]domain.Job, error) {
 	// 仅返回当前账号和任务类型的数据。
 	for _, job := range items {
 		if job.Kind == kind && profile != "" && job.Profile == profile {
+			// 列表轮询不携带详细日志，点击时再读取任务详情。
+			for i := range job.Steps {
+				job.Steps[i].Logs = nil
+			}
 			result = append(result, job)
 		}
 	}
@@ -103,15 +109,11 @@ func (s *Service) StartPackage(ctx context.Context, profile, appID string) (doma
 	if !domain.AppIDPattern.MatchString(appID) {
 		return domain.Job{}, 400, errors.New("请选择要打包的妙搭应用")
 	}
-	selected, err := s.Lark.SelectProfile(ctx, profile, true)
-	if err != nil {
-		return domain.Job{}, 401, err
-	}
 	job := domain.Job{
-		Kind: "package", Profile: selected.Name, Name: appID, Source: domain.App{ID: appID},
+		Kind: "package", Profile: profile, Name: appID, Source: domain.App{ID: appID},
 		Steps: domain.NewSteps("检查应用权限", "获取应用源码", "导出部署配置", "生成安装包", "校验安装包"),
 	}
-	return s.newJob(job)
+	return s.newJob(ctx, job)
 }
 
 func (s *Service) StartDeploy(ctx context.Context, profile, importID, name string) (domain.Job, int, error) {
@@ -123,19 +125,15 @@ func (s *Service) StartDeploy(ctx context.Context, profile, importID, name strin
 	if len([]rune(name)) == 0 || len([]rune(name)) > 100 {
 		return domain.Job{}, 400, errors.New("应用名称须为 1 至 100 个字符")
 	}
-	selected, err := s.Lark.SelectProfile(ctx, profile, true)
-	if err != nil {
-		return domain.Job{}, 401, err
-	}
 	labels := []string{"校验并解压安装包", "创建/复用应用", "提交并推送代码", "发布上线"}
 	if imported.Meta.App.Type == "full_stack" {
 		labels = append([]string{"校验并解压安装包"}, domain.FullDeploySteps...)
 	}
 	job := domain.Job{
-		Kind: "deploy", Profile: selected.Name, Name: name, Source: imported.Meta.App,
+		Kind: "deploy", Profile: profile, Name: name, Source: imported.Meta.App,
 		ImportID: importID, Steps: domain.NewSteps(labels...),
 	}
-	return s.newJob(job)
+	return s.newJob(ctx, job)
 }
 
 func (s *Service) deploymentPackage(importID string) (domain.Attachment, int, error) {
@@ -149,9 +147,13 @@ func (s *Service) deploymentPackage(importID string) (domain.Attachment, int, er
 	return imported, 200, nil
 }
 
-func (s *Service) newJob(job domain.Job) (domain.Job, int, error) {
+func (s *Service) newJob(ctx context.Context, job domain.Job) (domain.Job, int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// 入队和删除共用锁，防止删除后使用旧账号创建任务。
+	if _, err := s.Lark.SelectProfile(ctx, job.Profile, true); err != nil {
+		return domain.Job{}, 401, err
+	}
 	if job.Kind == "deploy" {
 		existing, err := s.Jobs.List()
 		if err != nil {
@@ -207,6 +209,9 @@ func (s *Service) runJob(job domain.Job) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Minute)
 	defer cancel()
+	ctx = s.Miaoda.RecordJob(ctx, &job)
+	defer s.Miaoda.EndJobLogging(&job)
+	diagnostics.Record(ctx, "info", "任务开始：%s；应用 %s；继续节点 %s", job.Kind, job.Name, job.ResumeFrom)
 	var err error
 	if job.Kind == "package" {
 		err = s.packageJob(ctx, &job)
@@ -214,6 +219,16 @@ func (s *Service) runJob(job domain.Job) {
 		err = s.deployJob(ctx, &job)
 	}
 	job.Finish(err)
+	// 失败也记录终态，确保异常归属对应步骤。
+	if err != nil {
+		for _, step := range job.Steps {
+			if step.Status == domain.StepFailed {
+				s.Miaoda.SetStep(&job, step.Key, step.Status, step.Detail)
+			}
+		}
+		diagnostics.Record(ctx, "error", "任务失败：%v", err)
+	}
+	s.Miaoda.FlushJobLogs(&job)
 	// 输出各步骤的最终耗时，便于比较瓶颈。
 	for _, step := range job.Steps {
 		log.Printf("[timing] job_id=%s key=%q status=%s duration_ms=%d recorded=%t incomplete=%t estimated=%t",
@@ -225,7 +240,7 @@ func (s *Service) runJob(job domain.Job) {
 	}
 	if err != nil {
 		log.Printf("[job] finished job_id=%s status=%s duration_ms=%d total_duration_ms=%d queue_duration_ms=%d target_id=%s error=%q",
-			job.ID, job.Status, time.Since(started).Milliseconds(), job.DurationMs, job.QueueDurationMs, job.TargetID, err)
+			job.ID, job.Status, time.Since(started).Milliseconds(), job.DurationMs, job.QueueDurationMs, job.TargetID, diagnostics.Sanitize(err.Error()))
 		return
 	}
 	log.Printf("[job] finished job_id=%s status=%s duration_ms=%d total_duration_ms=%d queue_duration_ms=%d target_id=%s release_id=%s",
@@ -240,6 +255,7 @@ func (s *Service) deployJob(ctx context.Context, job *domain.Job) error {
 	}
 	filename := filepath.Join(s.Jobs.ImportDir(job.ImportID), "package.zip")
 	log.Printf("[job] package_validate job_id=%s import_id=%s resume=%t", job.ID, job.ImportID, resuming)
+	diagnostics.Record(ctx, "info", "校验安装包：%s；断点续跑 %t", job.ImportID, resuming)
 	if _, err := s.Archive.Inspect(filename); err != nil {
 		if resuming {
 			s.Miaoda.SetStep(job, validate, domain.StepRunning, "")
@@ -248,7 +264,7 @@ func (s *Service) deployJob(ctx context.Context, job *domain.Job) error {
 	}
 	work, err := os.MkdirTemp(s.Jobs.JobDir(job.ID), "deploy-")
 	if err != nil {
-		return errors.New("无法创建部署工作目录")
+		return fmt.Errorf("无法创建部署工作目录：%w", err)
 	}
 	defer os.RemoveAll(work)
 	source := filepath.Join(work, "source")
@@ -259,6 +275,7 @@ func (s *Service) deployJob(ctx context.Context, job *domain.Job) error {
 		return err
 	}
 	log.Printf("[job] package_extracted job_id=%s app_type=%s work_dir=%q", job.ID, job.Source.Type, work)
+	diagnostics.Record(ctx, "info", "安装包解压完成；应用类型 %s", job.Source.Type)
 	if !resuming {
 		s.Miaoda.SetStep(job, validate, domain.StepSuccess, "")
 	}

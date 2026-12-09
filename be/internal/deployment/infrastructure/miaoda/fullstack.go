@@ -16,6 +16,7 @@ import (
 	"app-deployment-platform/internal/deployment/domain"
 	"app-deployment-platform/internal/deployment/infrastructure/larkcli"
 	"app-deployment-platform/internal/deployment/infrastructure/persistence"
+	"app-deployment-platform/internal/diagnostics"
 )
 
 const assembleRelativeDir = "docs/agent_assemble"
@@ -75,6 +76,10 @@ func (s *Client) DeployFullStack(ctx context.Context, j *domain.Job, work, sourc
 	if codeStage {
 		s.SetStep(j, "拉取应用代码", "running", "")
 		var err error
+		ctx, err = s.gitContext(ctx, j.Profile, work)
+		if err != nil {
+			return err
+		}
 		repo, credentials, err = s.cloneFullStackRepo(ctx, j, work)
 		if err != nil {
 			return err
@@ -352,6 +357,7 @@ func (s *Client) commitAndPushFullStack(ctx context.Context, repo string, creden
 	var pushErr error
 	// 瞬时网关错误允许重试同一提交。
 	for attempt := 0; attempt < 3; attempt++ {
+		diagnostics.Record(ctx, "info", "推送分支 %s；第 %d / 3 次尝试", Branch, attempt+1)
 		if _, pushErr = s.Git.Command(ctx, repo, "push", "origin", Branch); pushErr == nil {
 			return nil
 		}
@@ -647,6 +653,7 @@ func (s *Client) releaseFullStack(ctx context.Context, j *domain.Job, work strin
 			consecutiveFailures = 0
 			status, payload := releasePayload(detail)
 			if status != lastStatus {
+				diagnostics.Record(ctx, "info", "发布 %s 状态：%s", j.ReleaseID, status)
 				log.Printf("[release] target_id=%s release_id=%s status=%q", j.TargetID, j.ReleaseID, status)
 				lastStatus = status
 			}
@@ -659,6 +666,7 @@ func (s *Client) releaseFullStack(ctx context.Context, j *domain.Job, work strin
 				return nil
 			case "failed":
 				logs := releaseFailureDetails(payload)
+				diagnostics.Record(ctx, "error", "发布 %s 构建失败：\n%s", j.ReleaseID, strings.Join(logs, "\n"))
 				j.ReleaseID = ""
 				return errors.New("妙搭发布构建失败：" + strings.Join(logs, "；"))
 			}

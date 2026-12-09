@@ -3,6 +3,8 @@ package domain
 import (
 	"errors"
 	"time"
+
+	"app-deployment-platform/internal/diagnostics"
 )
 
 type App struct {
@@ -104,13 +106,14 @@ func (j *Job) FinishAt(err error, now time.Time) {
 		}
 		return
 	}
-	j.Status, j.Message = JobFailed, err.Error()
+	message := diagnostics.Sanitize(err.Error())
+	j.Status, j.Message = JobFailed, message
 	failedStep := ""
 	// 标记失败节点并阻断后续节点。
 	for i := range j.Steps {
 		switch j.Steps[i].Status {
 		case StepRunning:
-			j.Steps[i].SetStatus(StepFailed, err.Error(), now)
+			j.Steps[i].SetStatus(StepFailed, message, now)
 			failedStep = j.Steps[i].Label
 		case StepPending:
 			j.Steps[i].Status = StepBlocked
@@ -119,10 +122,46 @@ func (j *Job) FinishAt(err error, now time.Time) {
 	var reporter failureReporter
 	if errors.As(err, &reporter) {
 		info := reporter.FailureInfo()
+		info.Step, info.Summary = diagnostics.Sanitize(info.Step), diagnostics.Sanitize(info.Summary)
+		info.Details = append([]string(nil), info.Details...)
+		// 脚本异常原文先脱敏再保存。
+		for i := range info.Details {
+			info.Details[i] = diagnostics.Sanitize(info.Details[i])
+		}
+		if failedStep != "" {
+			if info.Step != "" && info.Step != failedStep {
+				info.Details = append([]string{"异常阶段：" + info.Step}, info.Details...)
+			}
+			info.Step = failedStep
+		} else if info.Step == "" {
+			info.Step = failedStep
+		}
 		j.Failure = &info
-		return
+	} else {
+		j.Failure = &FailureInfo{Step: failedStep, Summary: message}
 	}
-	j.Failure = &FailureInfo{Step: failedStep, Summary: err.Error()}
+	// 前置准备或排队中断也应有可点击的失败步骤。
+	if failedStep == "" {
+		index := StepIndex(j.Steps, j.Failure.Step)
+		if index < 0 {
+			index = StepIndex(j.Steps, j.ResumeFrom)
+		}
+		if index < 0 {
+			for i := range j.Steps {
+				if j.Steps[i].Status == StepBlocked {
+					index = i
+					break
+				}
+			}
+		}
+		if index < 0 && len(j.Steps) > 0 {
+			index = len(j.Steps) - 1
+		}
+		if index >= 0 {
+			j.Steps[index].SetStatus(StepFailed, message, now)
+			j.Failure.Step = j.Steps[index].Label
+		}
+	}
 }
 
 func (j *Job) PrepareRetry() error {

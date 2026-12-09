@@ -28,15 +28,8 @@ port_processes() {
   done
 }
 
-confirm_port_in_terminal() {
-  local answer
-  printf '%s\n' "$1" >&2
-  printf '%s' '结束这些进程并继续启动？[y/N] ' >&2
-  read -r answer && [[ "$answer" == [yY] || "$answer" == [yY][eE][sS] ]]
-}
-
 release_port() {
-  local port="$1" confirm="${2:-}" pids original message current current_processes pid attempt
+  local port="$1" pids original current current_processes pid attempt
   if [[ ! "$port" =~ ^[1-9][0-9]{0,4}$ ]] || [[ "$port" -gt 65535 ]]; then
     printf '%s\n' '端口必须是 1 至 65535 的整数。' >&2
     return 1
@@ -47,12 +40,6 @@ release_port() {
     printf '%s\n' "端口 $port 的占用已变化，请重新启动。" >&2
     return 1
   }
-  # 终端启动可在结束进程前要求确认。
-  if [[ -n "$confirm" ]]; then
-    message="$(printf '端口 %s 由以下进程占用：\n\n%s\n\n结束进程可能中断正在执行的任务。' "$port" "$original")"
-    "$confirm" "$message" || return 2
-  fi
-
   # 重新核对监听进程，避免结束后来占用端口的进程。
   current="$(port_listeners "$port")" || return 1
   [[ -n "$current" ]] || return 0

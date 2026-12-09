@@ -32,14 +32,8 @@ echo "构建前端..."
 npm --prefix "$ROOT_DIR/fe" run build
 
 source "$ROOT_DIR/scripts/port-guard.sh"
-release_port "$PORT" confirm_port_in_terminal || {
-  result=$?
-  if [[ "$result" -eq 2 ]]; then
-    echo "已取消启动。"
-    exit 0
-  fi
-  exit "$result"
-}
+# 自动释放端口，避免只读命令输出区等待输入。
+release_port "$PORT"
 
 echo "启动服务：http://127.0.0.1:$PORT/"
 export PORT

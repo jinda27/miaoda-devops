@@ -37,6 +37,9 @@ func NewAuthService(client *Client) *AuthService {
 }
 
 func (s *AuthService) Begin(ctx context.Context, profileName string) (Authorization, int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// 授权校验和任务创建共用删除锁，防止使用已移除的配置。
 	profile, err := s.client.SelectProfile(ctx, profileName, false)
 	if err != nil {
 		return Authorization{}, 400, err
@@ -44,9 +47,7 @@ func (s *AuthService) Begin(ctx context.Context, profileName string) (Authorizat
 	if profile.Error != nil && profile.Error.Subtype == "storage" {
 		return Authorization{}, 409, profile.Error
 	}
-	s.mu.Lock()
 	if pending := s.items[profile.Name]; pending.Status == "pending" {
-		s.mu.Unlock()
 		return pending, 200, nil
 	}
 	requestCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
@@ -60,7 +61,6 @@ func (s *AuthService) Begin(ctx context.Context, profileName string) (Authorizat
 	err = s.client.Run(requestCtx, s.client.WorkDir(), profile.Name, &device,
 		"auth", "login", "--domain", "apps", "--no-wait", "--json")
 	if err != nil {
-		s.mu.Unlock()
 		return Authorization{}, 502, err
 	}
 	address := device.URL
@@ -68,7 +68,6 @@ func (s *AuthService) Begin(ctx context.Context, profileName string) (Authorizat
 		address = device.Full
 	}
 	if !HTTPSURL(address) || device.Code == "" {
-		s.mu.Unlock()
 		return Authorization{}, 502, errors.New("飞书 CLI 未返回有效的授权链接")
 	}
 	// 尊重飞书给出的有效期，同时保留最长后台等待限制。
@@ -81,7 +80,6 @@ func (s *AuthService) Begin(ctx context.Context, profileName string) (Authorizat
 		cancel: taskCancel, done: make(chan struct{})}
 	authorization.QR = s.client.QRCode(requestCtx, profile.Name, address)
 	s.items[profile.Name] = authorization
-	s.mu.Unlock()
 	go s.complete(taskCtx, authorization, device.Code, !profile.Ready())
 	return authorization, 202, nil
 }

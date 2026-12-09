@@ -28,6 +28,20 @@ func TestCLIErrorPreservesAPIMessage(t *testing.T) {
 	}
 }
 
+func TestRunPreservesUnstructuredFailure(t *testing.T) {
+	work := t.TempDir()
+	binary := filepath.Join(work, "lark-cli")
+	script := "#!/bin/sh\nprintf 'fatal: network unreachable\\naccess_token=hidden-value\\n' >&2\nexit 2\n"
+	if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MIAODA_LARK_CLI", binary)
+	err := NewClient(work).Run(context.Background(), work, "test", nil, "apps", "+create")
+	if err == nil || !strings.Contains(err.Error(), "network unreachable") || strings.Contains(err.Error(), "hidden-value") {
+		t.Fatalf("lost or unsafe CLI error: %v", err)
+	}
+}
+
 // newAuthorizationTestClient 使用本地替身验证凭证隔离和授权状态。
 func newAuthorizationTestClient(t *testing.T) *Client {
 	t.Helper()
