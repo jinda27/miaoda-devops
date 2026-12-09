@@ -55,25 +55,53 @@ elif method == "GET" and path.endswith("/tables/demo"):
     if case == "api_error":
         print(json.dumps({"ok": False, "error": {"message": "rate limited token=fixture_secret"}}))
         sys.exit(0)
+    sequence_case = os.environ.get("SEQUENCE_CASE", "")
+    columns = [{
+        "name": "id",
+        "data_type": "uuid",
+        "is_primary_key": True,
+        "is_allow_null": False,
+    }, {
+        "name": "code",
+        "data_type": "text",
+        "is_allow_null": True,
+    }]
+    # 模拟列默认值引用序列：owned 取到定义，missing 未取到定义。
+    if sequence_case in ("owned", "missing"):
+        columns.append({
+            "name": "row_no",
+            "data_type": "int4",
+            "is_primary_key": False,
+            "is_allow_null": True,
+            "default_value": "nextval('demo_code_seq'::regclass)",
+        })
     print(json.dumps({
         "ok": True,
         "data": {
             "name": "demo",
-            "columns": [{
-                "name": "id",
-                "data_type": "uuid",
-                "is_primary_key": True,
-                "is_allow_null": False,
-            }, {
-                "name": "code",
-                "data_type": "text",
-                "is_allow_null": True,
-            }],
+            "columns": columns,
             "constraints": [{"name": "uq_demo_code", "type": "unique", "columns": ["code"]}],
             "indexes": [{"name": "uq_demo_code", "type": "unique", "columns": ["code"],
                          "definition": "CREATE UNIQUE INDEX uq_demo_code ON demo (code)"}],
         },
     }))
+    # 后置对象查询按场景返回序列定义。
+elif "obj_ddl" in data.get("sql", ""):
+    sequence_case = os.environ.get("SEQUENCE_CASE", "")
+    rows = []
+    if sequence_case == "owned":
+        rows.append({
+            "obj_kind": "sequence", "obj_name": "demo_code_seq",
+            "obj_ddl": "CREATE SEQUENCE IF NOT EXISTS \"demo_code_seq\" AS integer INCREMENT BY 1 "
+                       "MINVALUE 1 MAXVALUE 2147483647 START WITH 1 CACHE 1 NO CYCLE;",
+        })
+    if sequence_case == "standalone":
+        rows.append({
+            "obj_kind": "sequence", "obj_name": "demo_standalone_seq",
+            "obj_ddl": "CREATE SEQUENCE IF NOT EXISTS \"demo_standalone_seq\" AS bigint INCREMENT BY 1 "
+                       "MINVALUE 1 MAXVALUE 9223372036854775807 START WITH 1 CACHE 1 NO CYCLE;",
+        })
+    sql_result(rows)
 elif "pg_get_constraintdef" in data.get("sql", ""):
     rows = [{
         "object_kind": "constraint", "schema_name": "workspace_source",
@@ -150,7 +178,7 @@ class GenerateSchemaDdlTest(unittest.TestCase):
     def tearDownClass(cls):
         cls.component_dir.cleanup()
 
-    def generate(self, case="independent", table_case=""):
+    def generate(self, case="independent", table_case="", sequence_case=""):
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
             bin_dir = temp_path / "bin"
@@ -163,6 +191,7 @@ class GenerateSchemaDdlTest(unittest.TestCase):
             env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
             env["STRUCTURE_CASE"] = case
             env["TABLE_CASE"] = table_case
+            env["SEQUENCE_CASE"] = sequence_case
             env["DDL_TABLE_RETRIES"] = "3"
             env["DDL_TABLE_PARALLEL"] = "6"
             attempt_file = temp_path / "attempts"
@@ -185,7 +214,9 @@ class GenerateSchemaDdlTest(unittest.TestCase):
 
             file = output_dir / "20_tables_001.sql"
             ddl = file.read_text(encoding="utf-8") if file.exists() else ""
+            post_file = output_dir / "40_post.sql"
             attempts = int(attempt_file.read_text()) if attempt_file.exists() else 0
+            result.post_sql = post_file.read_text(encoding="utf-8") if post_file.exists() else ""
             self.assertNotIn("fixture_secret", result.stderr)
             self.assertNotIn("fixture_credential", result.stderr)
             # 查询失败不得写出可误用的 DDL。
@@ -227,6 +258,30 @@ class GenerateSchemaDdlTest(unittest.TestCase):
         self.assertIn("表结构查询重试：demo", result.stderr)
         self.assertIn('CREATE POLICY "read_demo" ON "demo"', ddl)
         self.assertIn("CREATE UNIQUE INDEX IF NOT EXISTS uq_demo_code", ddl)
+
+    def test_creates_column_default_sequence_before_table(self):
+        result, ddl = self.generate(sequence_case="owned")
+        self.assertEqual(0, result.returncode, result.stderr)
+        sequence = ("CREATE SEQUENCE IF NOT EXISTS \"demo_code_seq\" AS integer INCREMENT BY 1 "
+                    "MINVALUE 1 MAXVALUE 2147483647 START WITH 1 CACHE 1 NO CYCLE;")
+        # 序列必须出现在引用它的建表语句之前。
+        self.assertIn(sequence, ddl)
+        self.assertLess(ddl.index(sequence), ddl.index("CREATE TABLE IF NOT EXISTS"))
+        self.assertIn("建表前置序列 1 个", result.stderr)
+        # 已提前创建的序列不再写入后置文件。
+        self.assertEqual("", result.post_sql)
+
+    def test_keeps_unreferenced_sequence_in_post_file(self):
+        result, ddl = self.generate(sequence_case="standalone")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn('CREATE SEQUENCE IF NOT EXISTS "demo_standalone_seq" AS bigint', result.post_sql)
+        self.assertNotIn("CREATE SEQUENCE", ddl)
+
+    def test_rejects_missing_sequence_referenced_by_column_default(self):
+        result, _ = self.generate(sequence_case="missing")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("demo.row_no -> demo_code_seq", result.stderr)
+        self.assertIn("列默认值引用的序列未取到定义", result.stderr)
 
     def test_stops_after_bounded_retries_with_table_and_cli_error(self):
         result, _ = self.generate(table_case="persistent")

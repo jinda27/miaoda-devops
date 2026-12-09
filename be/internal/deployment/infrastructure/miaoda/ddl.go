@@ -59,6 +59,8 @@ var (
 	functionCallPattern = regexp.MustCompile(`(?i)((?:"[^"]+"|[A-Za-z_][A-Za-z0-9_]*)(?:\s*\.\s*(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_]*))?)\s*\(`)
 	// 序列名，用于补齐前置函数依赖
 	sequenceNamePattern = regexp.MustCompile(`(?i)^CREATE\s+SEQUENCE\s+(?:IF\s+NOT\s+EXISTS\s+)?([^\s;]+)`)
+	// 序列调用，用于匹配列默认值中的 nextval
+	sequenceCallPattern = regexp.MustCompile(`(?i)\bnextval\s*\(\s*'((?:[^']|'')+)'`)
 	// 表名与约束名，用于执行前检查是否已存在
 	constraintPattern = regexp.MustCompile(`(?is)^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?([^\s]+)\s+.*?\bADD\s+CONSTRAINT\s+([^\s]+)`)
 	insertHeadPattern = regexp.MustCompile(`(?i)^INSERT\s+INTO\b`)
@@ -293,28 +295,39 @@ func (s *Client) runDDLUnit(
 	return nil
 }
 
-// collectPreTableDDL 收集建表表达式依赖的函数及其序列。
+// collectPreTableDDL 收集建表表达式依赖的函数与序列。
 func collectPreTableDDL(units []ddlUnit) ([]string, map[string]bool) {
 	tableCalls := map[string]bool{}
+	tableSequences := map[string]bool{}
 	functions := map[string]string{}
 	sequences := map[string]string{}
+	sequenceOrder := []string{}
 	postOrder := []string{}
 	// 扫描建表调用与后置对象定义。
 	for _, unit := range units {
 		for _, stmt := range unit.stmts {
 			core := strings.TrimSpace(stripLeadingComments(stmt))
-			switch ddlPhase(unit.name) {
+			phase := ddlPhase(unit.name)
+			// 建表文件内与后置文件中的序列统一登记，文件顺序即创建顺序。
+			if phase == ddlPhaseTables || phase == ddlPhasePost {
+				if match := sequenceNamePattern.FindStringSubmatch(core); match != nil {
+					sequences[normalizeIdentifier(match[1])] = stmt
+					sequenceOrder = append(sequenceOrder, stmt)
+				}
+			}
+			switch phase {
 			case ddlPhaseTables:
 				for _, match := range functionCallPattern.FindAllStringSubmatch(core, -1) {
 					tableCalls[normalizeIdentifier(match[1])] = true
+				}
+				// 列默认值直接调用 nextval 时，序列必须先于建表创建。
+				for _, match := range sequenceCallPattern.FindAllStringSubmatch(core, -1) {
+					tableSequences[normalizeIdentifier(match[1])] = true
 				}
 			case ddlPhasePost:
 				postOrder = append(postOrder, stmt)
 				if match := functionNamePattern.FindStringSubmatch(core); match != nil {
 					functions[normalizeIdentifier(match[1])] = stmt
-				}
-				if match := sequenceNamePattern.FindStringSubmatch(core); match != nil {
-					sequences[normalizeIdentifier(match[1])] = stmt
 				}
 			}
 		}
@@ -330,17 +343,24 @@ func collectPreTableDDL(units []ddlUnit) ([]string, map[string]bool) {
 		}
 	}
 	selectedSequences := map[string]bool{}
-	// 补齐前置函数引用的序列。
+	// 补齐建表默认值与前置函数引用的序列。
 	for name, stmt := range sequences {
-		if containsSQLIdentifier(functionSQL.String(), name) {
+		if tableSequences[name] || containsSQLIdentifier(functionSQL.String(), name) {
 			selectedSequences[stmt] = true
 		}
 	}
 	early := []string{}
 	selected := map[string]bool{}
-	// 按 40_post.sql 原顺序输出依赖。
+	// 序列不依赖其他对象，全部先于函数创建。
+	for _, stmt := range sequenceOrder {
+		if selectedSequences[stmt] {
+			early = append(early, stmt)
+			selected[stmt] = true
+		}
+	}
+	// 函数按 40_post.sql 原顺序输出依赖。
 	for _, stmt := range postOrder {
-		if selectedFunctions[stmt] || selectedSequences[stmt] {
+		if selectedFunctions[stmt] {
 			early = append(early, stmt)
 			selected[stmt] = true
 		}

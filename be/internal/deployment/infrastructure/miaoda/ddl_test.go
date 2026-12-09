@@ -106,6 +106,47 @@ $function$;`
 	}
 }
 
+// 验证列默认值引用的序列在建表前创建，含建表文件内与旧版后置文件两种位置。
+func TestCollectPreTableDDLHoistsColumnSequences(t *testing.T) {
+	inline := `CREATE SEQUENCE IF NOT EXISTS "sync_task_audit_id_seq" AS integer INCREMENT BY 1 START WITH 1 CACHE 1;`
+	inPost := `CREATE SEQUENCE IF NOT EXISTS "demo_seq";`
+	unrelated := `CREATE SEQUENCE IF NOT EXISTS "unused_seq";`
+	trigger := `CREATE TRIGGER trg AFTER INSERT ON demo EXECUTE FUNCTION after_insert();`
+	audit := `CREATE TABLE IF NOT EXISTS "sync_task_audit" ("id" integer NOT NULL DEFAULT nextval('sync_task_audit_id_seq'::regclass));`
+	demo := `CREATE TABLE IF NOT EXISTS "demo" ("id" bigint DEFAULT nextval('public.demo_seq'::regclass));`
+	layouts := []struct {
+		name  string
+		units []ddlUnit
+		want  []string
+	}{
+		{"建表文件内", []ddlUnit{
+			{name: "20_tables_001.sql", stmts: []string{inline, audit, demo}},
+			{name: "40_post.sql", stmts: []string{inPost, unrelated, trigger}},
+		}, []string{inline, inPost}},
+		{"旧版后置文件", []ddlUnit{
+			{name: "20_tables_001.sql", stmts: []string{audit, demo}},
+			{name: "40_post.sql", stmts: []string{inPost, unrelated, trigger}},
+		}, []string{inPost}},
+	}
+	for _, layout := range layouts {
+		t.Run(layout.name, func(t *testing.T) {
+			early, selected := collectPreTableDDL(layout.units)
+			if strings.Join(early, "\n") != strings.Join(layout.want, "\n") {
+				t.Fatalf("前置依赖错误：%#v", early)
+			}
+			for _, stmt := range layout.want {
+				if !selected[stmt] {
+					t.Fatalf("序列未标记为前置依赖：%s", stmt)
+				}
+			}
+			// 未被引用的序列与触发器保持原执行阶段。
+			if selected[unrelated] || selected[trigger] {
+				t.Fatalf("无关对象不应提前：%#v", selected)
+			}
+		})
+	}
+}
+
 // 验证类型与约束通过存在性检查跳过，而不是 DO 块
 func TestMakeDDLStatementGuard(t *testing.T) {
 	typeItem := makeDDLStatement(`CREATE TYPE tabledefs AS ENUM ('A', 'B');`)
@@ -538,8 +579,17 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 case "$data" in
+  *"CREATE SEQUENCE"*"CREATE TABLE"*|*"CREATE TABLE"*"CREATE SEQUENCE"*)
+    echo "序列未在建表前创建" >&2; exit 1 ;;
   *"CREATE TYPE"*) touch types.ready ;;
-  *"CREATE SEQUENCE"*) test -f types.ready; touch dependencies.ready ;;
+  *"CREATE SEQUENCE"*)
+    test -f types.ready
+    # 建表前的串行请求必须包含全部被引用的序列。
+    case "$data" in
+      *"demo_seq"*"other_seq"*|*"other_seq"*"demo_seq"*) ;;
+      *) echo "建表前未创建全部序列" >&2; exit 1 ;;
+    esac
+    touch dependencies.ready ;;
   *"CREATE TABLE"*)
     test -f types.ready
     test -f dependencies.ready
@@ -573,9 +623,10 @@ printf '{"data":{"result":[]}}' > "$output"
 				t.Fatal(err)
 			}
 			files := map[string]string{
-				"10_types.sql":        `CREATE TYPE state AS ENUM ('A');`,
-				"20_tables_001.sql":   `CREATE TABLE demo (id bigint DEFAULT next_id());`,
-				"20_tables_002.sql":   `CREATE TABLE other (id bigint);`,
+				"10_types.sql":      `CREATE TYPE state AS ENUM ('A');`,
+				"20_tables_001.sql": `CREATE TABLE demo (id bigint DEFAULT next_id());`,
+				// 序列与建表写在同一文件，验证部署侧仍会先创建序列。
+				"20_tables_002.sql":   "CREATE SEQUENCE other_seq;\nCREATE TABLE other (id bigint DEFAULT nextval('other_seq'::regclass));",
 				"20_tables_003.sql":   `CREATE TABLE third (id bigint);`,
 				"20_tables_004.sql":   `CREATE TABLE fourth (id bigint);`,
 				"30_foreign_keys.sql": `ALTER TABLE other ADD CONSTRAINT fk FOREIGN KEY (id) REFERENCES demo (id);`,
