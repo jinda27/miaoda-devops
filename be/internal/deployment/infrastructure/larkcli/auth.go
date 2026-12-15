@@ -36,6 +36,23 @@ func NewAuthService(client *Client) *AuthService {
 	return &AuthService{client: client, items: map[string]Authorization{}}
 }
 
+// Shutdown 停止所有账号的后台授权进程。
+func (s *AuthService) Shutdown(ctx context.Context) {
+	s.mu.Lock()
+	var pending []chan struct{}
+	for _, task := range s.items {
+		if task.cancel != nil {
+			task.cancel()
+			pending = append(pending, task.done)
+		}
+	}
+	s.mu.Unlock()
+	// 等待子进程退出，不超过服务关闭期限。
+	for _, done := range pending {
+		_ = waitForQRTask(ctx, done)
+	}
+}
+
 func (s *AuthService) Begin(ctx context.Context, profileName string) (Authorization, int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

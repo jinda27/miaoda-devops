@@ -13,6 +13,8 @@ Mac 和 Windows 便携包均内置 Node.js/npm、lark-cli、Git 和打包组件�
 
 下载包缓存到项目的 `packages/`，校验 SHA256 后安装到当前用户的专用目录，已下载且校验通过的包会直接复用。平台启动时自动加入自身命令搜索路径。成品无需安装 Go；小型全栈打包组件内置于服务。版本、来源和校验值见 [`catalog.json`](be/internal/environment/infrastructure/catalog.json)。
 
+点击页面右上角「关闭服务」并确认，即可退出本地服务；源码热启动模式会同时停止前端和后台监听器。打包、部署或环境安装任务正在执行时需等待完成。关闭后页面显示「服务已关闭」，再次使用需重新启动平台。
+
 文档下载来源：[妙搭应用打包和部署方案 · 第三章安装文件](https://bytedance.larkoffice.com/wiki/Hf8swYthdiavnDkJ8oKcEQAQnCc)。自动下载需已安装 lark-cli，当前 CLI 用户有文档访问权限及 docs/drive 授权；不会继承启动工具的临时令牌。可用 `MIAODA_DOWNLOAD_PROFILE` 指定下载所用的本地租户配置。如果 lark-cli 尚未安装或缺少授权，在初始环境点击「打开下载文档」，手动下载对应包到 `packages/` 根目录后重试，平台会自动识别文件名并校验。文档附件令牌在每次回退时实时读取，不保存临时下载链接。
 
 ### 源码启动

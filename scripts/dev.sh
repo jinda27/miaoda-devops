@@ -12,6 +12,7 @@ RUNTIME_DIR="${TMPDIR:-/tmp}/miaoda-deployment-platform-dev-${UID}"
 WATCHER_PID_FILE="$RUNTIME_DIR/be-watcher.pid"
 BACKEND_PID_FILE="$RUNTIME_DIR/be-server.pid"
 FRONTEND_PID_FILE="$RUNTIME_DIR/fe.pid"
+SHUTDOWN_FILE="$RUNTIME_DIR/shutdown.request"
 BACKEND_LOG="$RUNTIME_DIR/be.log"
 FRONTEND_LOG="$RUNTIME_DIR/fe.log"
 SERVER_BIN="$RUNTIME_DIR/server"
@@ -115,10 +116,12 @@ watch_backend() {
   local current_signature
 
   cleanup_backend() {
+    local stopped_pid
+    stopped_pid="$(read_pid "$BACKEND_PID_FILE")"
     # 退出监听器时同步停止后端服务。
-    if [[ -n "$backend_pid" ]] && kill -0 "$backend_pid" 2>/dev/null; then
-      kill "$backend_pid" 2>/dev/null || true
-      wait "$backend_pid" 2>/dev/null || true
+    if [[ -n "$stopped_pid" ]] && kill -0 "$stopped_pid" 2>/dev/null; then
+      kill "$stopped_pid" 2>/dev/null || true
+      wait "$stopped_pid" 2>/dev/null || true
     fi
     rm -f "$BACKEND_PID_FILE"
   }
@@ -132,6 +135,11 @@ watch_backend() {
       rm -f "$next_bin"
       return
     fi
+    # 页面已请求关闭时不再启动编译后的服务。
+    if [[ -f "$SHUTDOWN_FILE" ]]; then
+      rm -f "$next_bin"
+      return
+    fi
     # 新版本就绪后停止旧进程。
     if [[ -n "$backend_pid" ]] && kill -0 "$backend_pid" 2>/dev/null; then
       kill "$backend_pid" 2>/dev/null || true
@@ -140,19 +148,26 @@ watch_backend() {
     mv "$next_bin" "$SERVER_BIN"
     (
       cd "$BACKEND_DIR"
-      PORT="$API_PORT" exec "$SERVER_BIN"
+      PORT="$API_PORT" MIAODA_DEV_SHUTDOWN_FILE="$SHUTDOWN_FILE" exec "$SERVER_BIN"
     ) &
     backend_pid=$!
     printf '%s\n' "$backend_pid" > "$BACKEND_PID_FILE"
     echo "[$(date '+%F %T')] 后端已启动：http://127.0.0.1:$API_PORT/"
   }
 
-  trap cleanup_backend EXIT INT TERM
+  trap cleanup_backend EXIT
+  trap 'exit 0' INT TERM
   previous_signature="$(backend_signature)"
   build_and_restart
   # 轮询源码指纹，实现无额外依赖的自动重启。
   while true; do
     sleep 0.8
+    # 服务关闭后同步退出前端和源码监听器。
+    if [[ -f "$SHUTDOWN_FILE" ]]; then
+      stop_pid_file "$FRONTEND_PID_FILE" "前端开发服务"
+      rm -f "$WATCHER_PID_FILE" "$SHUTDOWN_FILE"
+      break
+    fi
     current_signature="$(backend_signature)"
     # 源码未变化时继续等待。
     if [[ "$current_signature" == "$previous_signature" ]]; then
@@ -198,6 +213,7 @@ start_dev() {
   stop_dev
   stop_port "$API_PORT"
   stop_port "$FRONTEND_PORT"
+  rm -f "$SHUTDOWN_FILE"
   : > "$BACKEND_LOG"
   : > "$FRONTEND_LOG"
 

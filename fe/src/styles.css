@@ -106,6 +106,12 @@ small { color: var(--muted); font-size: 0.85rem; }
   font-size: 0.88rem;
 }
 .separator { color: #a6a7b4; margin-inline: 6px; }
+.topbar-actions { display: flex; align-items: center; justify-content: flex-end; gap: 12px; min-width: 0; }
+.shutdown-button { flex-shrink: 0; white-space: nowrap; }
+.shutdown-error { margin: 20px clamp(20px, 3.6vw, 54px) 0; color: #91283e; }
+.service-status { min-height: 65dvh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; padding: 24px; text-align: center; }
+.service-status h1 { font-size: 1.6rem; }
+.service-status p { color: var(--muted); }
 .account-button {
   min-width: 0;
   display: flex;
@@ -490,7 +496,8 @@ tbody tr:hover { background: #fcfcff; }
   .sidebar { position: static; height: auto; gap: 10px; padding: 12px 16px 8px; border-right: 0; border-bottom: 1px solid var(--line); }
   .sidebar nav { display: flex; }
   .sidebar-foot, .nav-label { display: none; }
-  .topbar { min-height: 50px; }
+  .topbar { min-height: 50px; flex-wrap: wrap; }
+  .topbar-actions { flex: 1 1 auto; gap: 8px; }
   .topbar > span { white-space: nowrap; }
   .workspace { padding-top: 25px; }
   .switch-label { display: none; }

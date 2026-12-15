@@ -29,6 +29,9 @@ export default function App() {
   const [environment, setEnvironment] = useState(null)
   const [environmentChecking, setEnvironmentChecking] = useState(true)
   const [environmentError, setEnvironmentError] = useState('')
+  const [shuttingDown, setShuttingDown] = useState(false)
+  const [serviceClosed, setServiceClosed] = useState(false)
+  const [shutdownError, setShutdownError] = useState('')
 
   const refreshEnvironment = useCallback(async () => {
     setEnvironmentChecking(true)
@@ -120,9 +123,32 @@ export default function App() {
   const showWorkspace = authenticated && !showEnvironment && ['package', 'deploy'].includes(page)
   const title = showEnvironment ? '初始环境' : showWorkspace ? pages.find(({ id }) => id === page).label : '账号连接'
 
+  async function closeService() {
+    // 确认关闭范围，取消时继续保留当前页面。
+    if (shuttingDown || !window.confirm('关闭本地服务？\n关闭后平台将停止运行，再次使用时需要重新启动。')) return
+    setShuttingDown(true)
+    setShutdownError('')
+    try {
+      await api('shutdown', { data: {} })
+      setServiceClosed(true)
+    } catch (err) {
+      setShutdownError(err.message)
+    } finally {
+      setShuttingDown(false)
+    }
+  }
+
+  // 卸载业务页面以停止轮询，保留明确的关闭结果。
+  if (serviceClosed) return (
+    <div className="service-status" role="status">
+      <h1>服务已关闭</h1>
+      <p>可以关闭此页面，再次使用时请重新启动妙搭部署平台。</p>
+    </div>
+  )
+
   return (
     <div className="shell">
-      <aside className="sidebar">
+      <aside className="sidebar" inert={shuttingDown}>
         <a className="brand" href="#package">
           <span className="brand-mark" aria-hidden="true"><i /><i /><i /></span>
           <span>妙搭部署平台</span>
@@ -147,15 +173,21 @@ export default function App() {
       <div className="surface">
         <header className="topbar">
           <span>工作台 <span className="separator">/</span> {title}</span>
-          {authenticated && (
-            <button className="account-button" onClick={switchAccount}>
-              <span className="avatar" aria-hidden="true">{account.user.slice(0, 1)}</span>
-              <span className="account-name">{account.name} · {account.user}</span>
-              <span className="switch-label">切换账号</span>
+          <div className="topbar-actions">
+            {authenticated && (
+              <button className="account-button" disabled={shuttingDown} onClick={switchAccount}>
+                <span className="avatar" aria-hidden="true">{account.user.slice(0, 1)}</span>
+                <span className="account-name">{account.name} · {account.user}</span>
+                <span className="switch-label">切换账号</span>
+              </button>
+            )}
+            <button className="button secondary danger shutdown-button" disabled={shuttingDown} onClick={closeService}>
+              {shuttingDown ? '正在关闭…' : '关闭服务'}
             </button>
-          )}
+          </div>
         </header>
-        <main>
+        <main inert={shuttingDown} aria-busy={shuttingDown}>
+          {shutdownError && <div className="shutdown-error" role="alert">{shutdownError}</div>}
           {showEnvironment ? (
             <EnvironmentSetup report={environment} checking={environmentChecking} error={environmentError}
               onCheck={refreshEnvironment} onComplete={finishInstallation} onContinue={() => { location.hash = '#account' }} />

@@ -40,3 +40,17 @@ test('repackage sends a protected write request for the selected profile', async
   const result = await api('jobs/job-id/repackage', { params: { profile: 'tenant' }, data: {} })
   assert.equal(result.id, 'new-job')
 })
+
+test('shutdown uses a protected POST and preserves a busy-service rejection', async (t) => {
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(url, '/api/shutdown')
+    assert.equal(options.method, 'POST')
+    assert.equal(options.headers['X-Platform-Request'], '1')
+    return new Response(JSON.stringify({ message: '有部署任务正在执行' }), { status: 409 })
+  })
+  await assert.rejects(api('shutdown', { data: {} }), (error) => {
+    assert.equal(error.status, 409)
+    assert.equal(error.message, '有部署任务正在执行')
+    return true
+  })
+})

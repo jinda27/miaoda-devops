@@ -38,6 +38,17 @@ func NewConfigService(client *Client) *ConfigService {
 	return &ConfigService{client: client}
 }
 
+// Shutdown 停止后台租户配置进程。
+func (s *ConfigService) Shutdown(ctx context.Context) {
+	s.mu.Lock()
+	done := s.done
+	if s.cancel != nil {
+		s.cancel()
+	}
+	s.mu.Unlock()
+	_ = waitForQRTask(ctx, done)
+}
+
 func (s *ConfigService) Begin(ctx context.Context, name string) (TenantConfiguration, int, error) {
 	return s.begin(ctx, name, false, false)
 }
