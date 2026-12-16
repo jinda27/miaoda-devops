@@ -1,5 +1,7 @@
 package domain
 
+const DeploymentHistoryLimit = 10
+
 const (
 	JobQueued  = "queued"
 	JobRunning = "running"

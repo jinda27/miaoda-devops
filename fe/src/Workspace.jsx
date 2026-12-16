@@ -113,7 +113,16 @@ export default function Workspace({ profile, page, onAccount }) {
   }, [page, profile.name, revision])
 
   const showJob = useCallback((job) => {
-    setJobs((items) => [job, ...items.filter(({ id }) => job.id !== id)])
+    setJobs((items) => {
+      const next = [job, ...items.filter((item) => {
+        // 新任务替换同一任务的旧快照。
+        if (item.id === job.id) return false
+        // 新打包立即替换同一应用的旧记录。
+        return job.kind !== 'package' || !job.source?.app_id || item.source?.app_id !== job.source.app_id
+      })]
+      // 新部署创建后立即将记录列表限制为十条。
+      return job.kind === 'deploy' ? next.slice(0, 10) : next
+    })
     selectJob(job.id)
     setRevision((n) => n + 1)
   }, [selectJob])

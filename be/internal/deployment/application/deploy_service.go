@@ -52,6 +52,7 @@ func NewService(root string) (*Service, error) {
 	if err := service.interruptJobs(); err != nil {
 		return nil, err
 	}
+	service.pruneDeploymentHistory()
 	log.Printf("[service] initialized data_dir=%q", root)
 	return service, nil
 }
@@ -96,9 +97,35 @@ func (s *Service) ListJobs(kind, profile string) ([]domain.Job, error) {
 		}
 	}
 	sort.Slice(result, func(i, j int) bool {
+		// 相同时间保持稳定顺序，与记录清理一致。
+		if result[i].CreatedAt.Equal(result[j].CreatedAt) {
+			return result[i].ID > result[j].ID
+		}
 		return result[i].CreatedAt.After(result[j].CreatedAt)
 	})
-	return result, nil
+	// 部署列表最多显示最新十次任务。
+	if kind == "deploy" && len(result) > domain.DeploymentHistoryLimit {
+		result = result[:domain.DeploymentHistoryLimit]
+	}
+	// 仅打包记录按应用去重。
+	if kind != "package" {
+		return result, nil
+	}
+	latest := make([]domain.Job, 0, len(result))
+	seen := make(map[string]struct{}, len(result))
+	// 按创建时间倒序，每个应用仅保留最新一次打包。
+	for _, job := range result {
+		// 缺少应用 ID 的旧记录分别保留，避免误合并。
+		if job.Source.ID != "" {
+			// 最新记录已保留时跳过该应用的旧任务。
+			if _, exists := seen[job.Source.ID]; exists {
+				continue
+			}
+			seen[job.Source.ID] = struct{}{}
+		}
+		latest = append(latest, job)
+	}
+	return latest, nil
 }
 
 func (s *Service) GetJob(id, profile string) (domain.Job, error) {
@@ -148,6 +175,10 @@ func (s *Service) deploymentPackage(importID string) (domain.Attachment, int, er
 }
 
 func (s *Service) newJob(ctx context.Context, job domain.Job) (domain.Job, int, error) {
+	// 创建部署后清理旧记录，先释放入队锁再执行。
+	if job.Kind == "deploy" {
+		defer s.pruneDeploymentHistory()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// 入队和删除共用锁，防止删除后使用旧账号创建任务。
@@ -199,6 +230,10 @@ func (s *Service) newJob(ctx context.Context, job domain.Job) (domain.Job, int, 
 func (s *Service) runJob(job domain.Job) {
 	s.worker.Lock()
 	defer s.worker.Unlock()
+	// 任务收尾后清理此前仍在执行的旧部署记录。
+	if job.Kind == "deploy" {
+		defer s.pruneDeploymentHistory()
+	}
 	started := time.Now()
 	job.Start(started)
 	log.Printf("[job] started job_id=%s kind=%s resume_from=%q queue_duration_ms=%d total_duration_ms=%d",
