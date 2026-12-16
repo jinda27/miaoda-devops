@@ -86,9 +86,9 @@
     {
       "path": "shared/miaoda-app-assemble-scripts.tar.gz",
       "component": "assemble",
-      "version": "2026.12.09",
+      "version": "2026.12.16",
       "platform": "shared",
-      "sha256": "0a147d97431519a96f7be17ca14b65630d43697587023265d3646fb396cd4e1c"
+      "sha256": "75c8b7927d8a78b6ddefc37d4d0bb9837f5e0abf5114d8762ba569ebf9137dbe"
     }
   ]
 }
