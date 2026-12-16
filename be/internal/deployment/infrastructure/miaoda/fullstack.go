@@ -659,10 +659,7 @@ func (s *Client) releaseFullStack(ctx context.Context, j *domain.Job, work strin
 			}
 			switch status {
 			case "finished":
-				if address := nestedString(payload, "online_url"); larkcli.HTTPSURL(address) {
-					j.OnlineURL = address
-				}
-				s.SetStep(j, stepName, "success", "release_id="+j.ReleaseID)
+				s.completePublishedRelease(ctx, j, work, nestedString(payload, "online_url"))
 				return nil
 			case "failed":
 				logs := releaseFailureDetails(payload)

@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"app-deployment-platform/internal/deployment/domain"
-	"app-deployment-platform/internal/deployment/infrastructure/larkcli"
 	"app-deployment-platform/internal/diagnostics"
 )
 
@@ -108,10 +107,7 @@ func (s *Client) DeploySource(ctx context.Context, j *domain.Job, work, source s
 		}
 		switch status.Status {
 		case "finished":
-			if larkcli.HTTPSURL(status.URL) {
-				j.OnlineURL = status.URL
-			}
-			setStep(publish, "success", "")
+			s.completePublishedRelease(ctx, j, work, status.URL)
 			return nil
 		case "failed":
 			j.ReleaseID = ""

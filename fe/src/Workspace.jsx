@@ -19,10 +19,17 @@ function PackageDownload({ job, className }) {
   return <a className={className} href={href}>下载安装包</a>
 }
 
-function formatTime(value) {
+function formatTime(value, full = false) {
+  const date = new Date(value ?? NaN)
+  // 缺失或无效的时间不影响进度面板展示。
+  if (!Number.isFinite(date.getTime())) return '未记录'
+  // 进度面板精确到秒，历史列表保持简短。
   return new Intl.DateTimeFormat('zh-CN', {
-    month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
-  }).format(new Date(value))
+    year: full ? 'numeric' : undefined,
+    month: full ? '2-digit' : 'numeric', day: full ? '2-digit' : 'numeric',
+    hour: '2-digit', minute: '2-digit', second: full ? '2-digit' : undefined,
+    hourCycle: 'h23',
+  }).format(date)
 }
 
 function formatSize(bytes) {
@@ -709,6 +716,11 @@ export function JobProgress({ job, onRetry, retrying, onRepackage, repackaging, 
         </div>
         <p className="progress-count muted" aria-live="polite">已处理 {advanced} / {job.steps.length} 步</p>
         <div className="timing-summary">
+          {job.kind === 'package' && (
+            <span className="package-time" title="打包任务创建时间">打包时间
+              <strong><time dateTime={job.createdAt}>{formatTime(job.createdAt, true)}</time></strong>
+            </span>
+          )}
           <span title="累计执行时间，包含重试，不含排队和失败后的等待">总耗时 <strong>{recordedDuration(job, totalDuration)}</strong></span>
           <span title="历次执行前的累计排队时间">排队 <strong>{waitDuration == null ? '未记录' : (job.timingEstimated ? '≈ ' : '') + formatDuration(waitDuration)}</strong></span>
         </div>
