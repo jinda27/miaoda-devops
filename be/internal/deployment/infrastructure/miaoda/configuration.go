@@ -3,6 +3,8 @@ package miaoda
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/netip"
 	"os"
 	"regexp"
 	"strconv"
@@ -170,7 +172,17 @@ func parseAutomationDocument(path string) ([]map[string]any, error) {
 				trigger["record_change_condition"] = condition
 			}
 		case "webhook":
-			trigger["webhook_condition"] = map[string]any{"white_ip_list": stringSlice(item["white_ip_list"])}
+			condition := map[string]any{}
+			// 未声明时省略白名单，显式空数组则原样发送。
+			if raw, ok := item["white_ip_list"]; ok {
+				ips, err := webhookIPs(raw)
+				// 不提交格式错误的白名单，以免意外放宽限制。
+				if err != nil {
+					return nil, fmt.Errorf("自动化 %s 的 white_ip_list：%w", name, err)
+				}
+				condition["white_ip_list"] = ips
+			}
+			trigger["webhook_condition"] = condition
 		case "feishu_approval":
 			code, event := strings.TrimSpace(toString(item["approval_code"])), strings.TrimSpace(toString(item["event_type"]))
 			if code != "" && event != "" {
@@ -234,6 +246,36 @@ func toString(value any) string {
 func mustJSON(value any) []byte {
 	raw, _ := json.Marshal(value)
 	return raw
+}
+
+// webhookIPs 保留新包的数组，并还原旧包中编码为字符串的 IP 列表。
+func webhookIPs(value any) ([]string, error) {
+	var ips []string
+	// 只接受内联数组、旧版 JSON 数组字符串和逗号分隔地址。
+	switch v := value.(type) {
+	case []string:
+		ips = v
+	case string:
+		text := strings.TrimSpace(v)
+		// JSON 数组解码失败时不回退为空名单。
+		if strings.HasPrefix(text, "[") {
+			if err := json.Unmarshal([]byte(text), &ips); err != nil {
+				return nil, errors.New("不是有效的 IP 地址数组")
+			}
+		} else {
+			ips = strings.Split(text, ",")
+		}
+	default:
+		return nil, errors.New("必须是 IP 地址数组")
+	}
+	// 逐项校验地址，保留原顺序，不接受 CIDR 或接口区域标识。
+	for i, ip := range ips {
+		ips[i] = strings.TrimSpace(ip)
+		if addr, err := netip.ParseAddr(ips[i]); err != nil || addr.Zone() != "" {
+			return nil, fmt.Errorf("第 %d 项不是有效的单个 IP 地址，不支持 CIDR", i+1)
+		}
+	}
+	return ips, nil
 }
 
 func stringSlice(value any) []string {
