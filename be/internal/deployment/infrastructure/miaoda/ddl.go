@@ -21,15 +21,14 @@ import (
 	"app-deployment-platform/internal/diagnostics"
 )
 
-// DDL 按阶段执行，同阶段最多三个文件并发提交。
-
 const (
 	ddlRelativeDir = "docs/agent_assemble/ddl"
 	ddlPhaseTypes  = "types"
 	ddlPhaseTables = "tables"
 	ddlPhasePost   = "post"
 	ddlPhaseInsert = "inserts"
-	ddlConcurrency = 3
+	// 同一部署任务串行写入 DDL，避免竞争目标库的迁移版本号。
+	ddlConcurrency = 1
 )
 
 var (
@@ -101,7 +100,7 @@ type ddlStatement struct {
 	repairedEnumLabelCount int
 }
 
-// runDDL 按阶段读取 DDL，阶段内并发提交文件。
+// runDDL 按阶段和文件名顺序执行 DDL。
 func (s *Client) runDDL(ctx context.Context, j *domain.Job, source, work string) error {
 	started := time.Now()
 	dir := filepath.Join(source, filepath.FromSlash(ddlRelativeDir))
@@ -132,7 +131,7 @@ func (s *Client) runDDL(ctx context.Context, j *domain.Job, source, work string)
 	for start := 0; start < len(units); {
 		phase := ddlPhase(units[start].name)
 		end := start + 1
-		// 同阶段连续文件交给固定大小的协程池。
+		// 找到当前阶段的全部连续文件。
 		for end < len(units) && ddlPhase(units[end].name) == phase {
 			end++
 		}
@@ -161,7 +160,7 @@ func (s *Client) runDDL(ctx context.Context, j *domain.Job, source, work string)
 		stageStarted := time.Now()
 		log.Printf("[ddl] phase_started job_id=%s phase=%s files=%d", j.ID, phase, end-start)
 		diagnostics.Record(ctx, "info", "DDL 阶段开始：%s；%d 个文件", phase, end-start)
-		// 任一文件失败时取消同阶段请求，禁止进入后续阶段。
+		// 当前文件失败后停止执行后续文件和阶段。
 		if err := runDDLStage(ctx, units[start:end], func(ctx context.Context, unit ddlUnit) error {
 			return s.runDDLUnit(ctx, j, unit, suffix, earlySet, work)
 		}); err != nil {
@@ -185,7 +184,7 @@ func runDDLStage(ctx context.Context, units []ddlUnit, execute func(context.Cont
 	var workers sync.WaitGroup
 	var firstFailure sync.Once
 	var firstErr error
-	// 最多启动三个工作协程，不为每个文件创建协程。
+	// 按配置限制同时处理的文件数。
 	for i := 0; i < ddlConcurrency && i < len(units); i++ {
 		workers.Add(1)
 		go func() {

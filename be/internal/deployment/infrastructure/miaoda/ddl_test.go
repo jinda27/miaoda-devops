@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -308,32 +307,19 @@ func TestDDLPhaseOrder(t *testing.T) {
 	}
 }
 
-// 验证实际启动三个协程且全部文件恰好执行一次。
-func TestRunDDLStageConcurrency(t *testing.T) {
+// 验证前一个文件完成后才按顺序提交下一个文件。
+func TestRunDDLStageSerial(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	units := make([]ddlUnit, 9)
-	// 生成超过协程上限的任务。
-	for i := range units {
-		units[i].name = fmt.Sprint(i)
-	}
+	units := []ddlUnit{{name: "001"}, {name: "002"}, {name: "003"}}
 	started := make(chan string, len(units))
 	release := make(chan struct{})
 	defer close(release)
 	done := make(chan error, 1)
-	var active, maximum atomic.Int32
 	go func() {
 		done <- runDDLStage(ctx, units, func(ctx context.Context, unit ddlUnit) error {
-			current := active.Add(1)
-			defer active.Add(-1)
-			// 用原子更新记录同时执行的最大数量。
-			for previous := maximum.Load(); current > previous; previous = maximum.Load() {
-				if maximum.CompareAndSwap(previous, current) {
-					break
-				}
-			}
 			started <- unit.name
-			// 阻塞首批任务，验证队列不能启动第四个文件。
+			// 模拟尚未收到数据库响应的文件。
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -342,80 +328,52 @@ func TestRunDDLStageConcurrency(t *testing.T) {
 			}
 		})
 	}()
-	seen := map[string]bool{}
-	// 首批必须同时启动三个文件。
-	for i := 0; i < 3; i++ {
+	// 依次确认文件顺序和在途请求数。
+	for _, unit := range units {
 		select {
 		case name := <-started:
-			seen[name] = true
+			// 调度器必须保持安装包中的文件顺序。
+			if name != unit.name {
+				t.Fatalf("期望文件 %s，实际 %s", unit.name, name)
+			}
 		case <-ctx.Done():
-			t.Fatal("未同时启动三个文件")
+			t.Fatalf("文件 %s 未启动", unit.name)
 		}
-	}
-	// 前三个文件未释放时不得执行第四个。
-	select {
-	case name := <-started:
-		t.Fatalf("超过并发上限：%s", name)
-	default:
-	}
-	// 逐个释放全部任务，允许空闲协程领取后续文件。
-	for range units {
+		// 当前文件挂起时，不能有其他文件开始执行。
+		select {
+		case next := <-started:
+			t.Fatalf("%s 尚未完成就启动了 %s", unit.name, next)
+		case <-time.After(20 * time.Millisecond):
+		}
+		// 模拟当前文件执行成功。
 		select {
 		case release <- struct{}{}:
 		case <-ctx.Done():
-			t.Fatal("协程池未完成任务")
+			t.Fatal(ctx.Err())
 		}
 	}
-	// 等待协程退出后核对执行结果。
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-ctx.Done():
-		t.Fatal("协程池未退出")
-	}
-	close(started)
-	// 每个文件只允许出现一次。
-	for name := range started {
-		if seen[name] {
-			t.Fatalf("重复执行文件：%s", name)
-		}
-		seen[name] = true
-	}
-	if maximum.Load() != 3 || len(seen) != len(units) || active.Load() != 0 {
-		t.Fatalf("并发统计错误：maximum=%d files=%d active=%d", maximum.Load(), len(seen), active.Load())
+	// 所有文件成功后阶段才完成。
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }
 
-// 验证首次失败取消在途文件并停止领取剩余文件。
+// 验证首个文件失败后不再启动后续文件。
 func TestRunDDLStageFailure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	failure := errors.New("测试 DDL 失败")
-	firstBatch := make(chan struct{})
-	var started, exited atomic.Int32
-	units := []ddlUnit{{name: "fail"}, {name: "wait1"}, {name: "wait2"}, {name: "pending"}}
-	err := runDDLStage(ctx, units, func(ctx context.Context, unit ddlUnit) error {
-		defer exited.Add(1)
-		// 三个请求均启动后触发失败。
-		if started.Add(1) == 3 {
-			close(firstBatch)
+	units := []ddlUnit{{name: "fail"}, {name: "pending"}}
+	err := runDDLStage(ctx, units, func(_ context.Context, unit ddlUnit) error {
+		// 第二个文件不应被提交。
+		if unit.name != "fail" {
+			t.Errorf("失败后仍执行文件：%s", unit.name)
 		}
-		select {
-		case <-firstBatch:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-		// 一个文件失败，其余文件等待取消。
-		if unit.name == "fail" {
-			return failure
-		}
-		<-ctx.Done()
-		return ctx.Err()
+		return failure
 	})
-	if !errors.Is(err, failure) || started.Load() != 3 || exited.Load() != 3 {
-		t.Fatalf("失败未正确停止：err=%v started=%d exited=%d", err, started.Load(), exited.Load())
+	// 返回触发停止的原始错误。
+	if !errors.Is(err, failure) {
+		t.Fatalf("未返回文件执行错误：%v", err)
 	}
 	// 已取消的阶段不应执行任何文件。
 	cancel()
@@ -527,20 +485,24 @@ printf '{"data":{"result":[]}}'
 `)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	units := []ddlUnit{{name: "one"}, {name: "two"}, {name: "three"}}
-	err := runDDLStage(ctx, units, func(ctx context.Context, unit ddlUnit) error {
-		rows, err := client.sparkSQL(ctx, "test", "app_test", "dev", unit.name, work)
-		if err != nil {
-			return err
+	requests := []string{"one", "two", "three"}
+	results := make(chan error, len(requests))
+	// 独立请求仍可并发，不依赖 DDL 文件调度器。
+	for _, sql := range requests {
+		go func() {
+			rows, err := client.sparkSQL(ctx, "test", "app_test", "dev", sql, work)
+			// 每个请求必须读取属于自己的文件响应。
+			if err == nil && (len(rows) != 1 || rows[0]["sql"] != sql) {
+				err = fmt.Errorf("请求 %s 读取了错误响应：%v", sql, rows)
+			}
+			results <- err
+		}()
+	}
+	// 等待所有请求结束后再检查响应文件。
+	for range requests {
+		if err := <-results; err != nil {
+			t.Error(err)
 		}
-		// 每个请求必须读取属于自己的文件响应。
-		if len(rows) != 1 || rows[0]["sql"] != unit.name {
-			return fmt.Errorf("请求 %s 读取了错误响应：%v", unit.name, rows)
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
 	}
 	paths, err := os.ReadFile(filepath.Join(work, "output-paths"))
 	if err != nil {
