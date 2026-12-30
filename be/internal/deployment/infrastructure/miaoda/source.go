@@ -4,19 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"net/url"
 	"path/filepath"
 	"time"
 
 	"app-deployment-platform/internal/deployment/domain"
-	"app-deployment-platform/internal/diagnostics"
 )
 
 func (s *Client) DeploySource(ctx context.Context, j *domain.Job, work, source string) error {
 	const create = "创建/复用应用"
 	const push = "提交并推送代码"
-	const publish = "发布上线"
 
 	resumeIndex := domain.StepIndex(j.Steps, j.ResumeFrom)
 	setStep := func(key, status, detail string) {
@@ -60,70 +57,7 @@ func (s *Client) DeploySource(ctx context.Context, j *domain.Job, work, source s
 	} else {
 		setStep(push, "skipped", "代码已推送，继续查询上一次发布")
 	}
-	setStep(publish, "running", "")
-	if j.ReleaseID == "" {
-		var release struct {
-			Data struct {
-				ID string `json:"release_id"`
-			} `json:"data"`
-		}
-		if err := s.Lark.Run(ctx, work, j.Profile, &release, "apps", "+release-create", "--as", "user",
-			"--app-id", j.TargetID, "--branch", Branch, "--json"); err != nil {
-			return err
-		}
-		if release.Data.ID == "" {
-			return errors.New("妙搭未返回发布 ID，请检查目标应用发布记录")
-		}
-		j.ReleaseID = release.Data.ID
-		if err := s.Jobs.Save(j); err != nil {
-			return errors.New("无法保存发布 ID")
-		}
-	}
-	pollCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
-	ticker := time.NewTicker(3 * time.Second)
-	defer ticker.Stop()
-	lastStatus := ""
-	for {
-		var result struct {
-			Data struct {
-				releaseStatus
-				Release releaseStatus `json:"release"`
-			} `json:"data"`
-		}
-		err := s.Lark.Run(pollCtx, work, j.Profile, &result, "apps", "+release-get", "--as", "user",
-			"--app-id", j.TargetID, "--release-id="+j.ReleaseID, "--json")
-		if err != nil {
-			return err
-		}
-		status := result.Data.Release
-		if status.Status == "" {
-			status = result.Data.releaseStatus
-		}
-		if status.Status != lastStatus {
-			diagnostics.Record(ctx, "info", "发布 %s 状态：%s", j.ReleaseID, status.Status)
-			log.Printf("[release] target_id=%s release_id=%s status=%q", j.TargetID, j.ReleaseID, status.Status)
-			lastStatus = status.Status
-		}
-		switch status.Status {
-		case "finished":
-			s.completePublishedRelease(ctx, j, work, status.URL)
-			return nil
-		case "failed":
-			j.ReleaseID = ""
-			return errors.New("妙搭发布构建失败，请在目标应用的发布记录中查看错误")
-		}
-		select {
-		case <-pollCtx.Done():
-			return errors.New("发布状态查询超时，可重试查询同一个发布")
-		case <-ticker.C:
-		}
-	}
-}
-
-type releaseStatus struct {
-	Status string `json:"status"`
-	URL    string `json:"online_url"`
+	return s.PublishRelease(ctx, j, work)
 }
 
 func (s *Client) checkTargetName(ctx context.Context, j *domain.Job) error {

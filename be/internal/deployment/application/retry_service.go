@@ -18,10 +18,17 @@ func (s *Service) RetryDeploy(ctx context.Context, id, profile string) (domain.J
 		return domain.Job{}, 401, err
 	}
 	job, err := s.Jobs.Get(id, profile)
-	if err != nil || job.Kind != "deploy" || job.Status != domain.JobFailed {
+	if err != nil || job.Kind != "deploy" || (job.Status != domain.JobFailed && !job.WaitingForRelease()) {
 		return domain.Job{}, 409, errors.New("当前任务无法重新部署")
 	}
-	s.readDeployState(&job)
+	// 审批查询绑定原目标和原发布 ID，缺失时不能退回创建发布。
+	if job.WaitingForRelease() {
+		if job.ReleaseID == "" || !domain.AppIDPattern.MatchString(job.TargetID) {
+			return domain.Job{}, 409, errors.New("缺少原发布记录，请在妙搭后台核对审批结果")
+		}
+	} else {
+		s.readDeployState(&job)
+	}
 	if job.Overwrite != nil {
 		items, err := s.Jobs.List()
 		if err != nil {
@@ -29,7 +36,7 @@ func (s *Service) RetryDeploy(ctx context.Context, id, profile string) (domain.J
 		}
 		for _, item := range items {
 			if item.ID != job.ID && item.Kind == "deploy" && item.TargetID == job.TargetID &&
-				(item.Status == domain.JobQueued || item.Status == domain.JobRunning || item.CreatedAt.After(job.CreatedAt)) {
+				(item.HoldsTarget() || item.CreatedAt.After(job.CreatedAt)) {
 				return domain.Job{}, 409, errors.New("目标应用已有其他或更新的部署任务，请使用最新的任务记录")
 			}
 		}

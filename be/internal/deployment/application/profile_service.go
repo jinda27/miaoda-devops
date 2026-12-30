@@ -3,8 +3,6 @@ package application
 import (
 	"context"
 	"errors"
-
-	"app-deployment-platform/internal/deployment/domain"
 )
 
 func (s *Service) RemoveProfile(ctx context.Context, name string) (int, error) {
@@ -16,7 +14,7 @@ func (s *Service) RemoveProfile(ctx context.Context, name string) (int, error) {
 	}
 	// 保留排队及运行中任务所需的账号凭据。
 	for _, job := range items {
-		if job.Profile == name && (job.Status == domain.JobQueued || job.Status == domain.JobRunning) {
+		if job.Profile == name && job.HoldsTarget() {
 			return 409, errors.New("该账号有进行中的打包或部署任务，请任务结束后再删除")
 		}
 	}

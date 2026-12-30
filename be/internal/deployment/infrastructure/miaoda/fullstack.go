@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -152,7 +151,7 @@ func (s *Client) DeployFullStack(ctx context.Context, j *domain.Job, work, sourc
 		}
 	}
 	if shouldRun("发布上线") {
-		if err := s.releaseFullStack(ctx, j, work); err != nil {
+		if err := s.PublishRelease(ctx, j, work); err != nil {
 			return err
 		}
 	}
@@ -607,77 +606,14 @@ func (s *Client) deployEnvironment(ctx context.Context, j *domain.Job, work, sou
 	return nil
 }
 
-// releaseFullStack 创建发布并等待完成。
-func (s *Client) releaseFullStack(ctx context.Context, j *domain.Job, work string) error {
-	const stepName = "发布上线"
-	s.SetStep(j, stepName, "running", "")
-	if j.ReleaseID == "" {
-		var created map[string]any
-		if err := s.Request(ctx, j.Profile, work, "POST", Path(j.TargetID, "/releases"), nil,
-			map[string]any{"branch": Branch}, &created); err != nil {
-			return fmt.Errorf("创建发布失败：%w", err)
-		}
-		j.ReleaseID = nestedString(created, "release_id")
-		if j.ReleaseID == "" {
-			if release, ok := created["release"].(map[string]any); ok {
-				j.ReleaseID = nestedString(release, "release_id")
-			}
-		}
-		if j.ReleaseID == "" {
-			j.ReleaseID = nestedString(created, "id")
-		}
-		if j.ReleaseID == "" {
-			return errors.New("妙搭未返回发布 ID")
-		}
-		if err := s.Jobs.Save(j); err != nil {
-			return errors.New("发布已创建，但无法保存发布 ID")
-		}
-	}
-
-	pollCtx, cancel := context.WithTimeout(ctx, 200*time.Second)
-	defer cancel()
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	consecutiveFailures := 0
-	lastStatus := ""
-	for {
-		var detail map[string]any
-		err := s.Request(pollCtx, j.Profile, work, "GET",
-			Path(j.TargetID, "/releases/"+url.PathEscape(j.ReleaseID)), nil, nil, &detail)
-		if err != nil {
-			consecutiveFailures++
-			if consecutiveFailures >= 10 {
-				return fmt.Errorf("发布状态连续查询失败：%w", err)
-			}
-		} else {
-			consecutiveFailures = 0
-			status, payload := releasePayload(detail)
-			if status != lastStatus {
-				diagnostics.Record(ctx, "info", "发布 %s 状态：%s", j.ReleaseID, status)
-				log.Printf("[release] target_id=%s release_id=%s status=%q", j.TargetID, j.ReleaseID, status)
-				lastStatus = status
-			}
-			switch status {
-			case "finished":
-				s.completePublishedRelease(ctx, j, work, nestedString(payload, "online_url"))
-				return nil
-			case "failed":
-				logs := releaseFailureDetails(payload)
-				diagnostics.Record(ctx, "error", "发布 %s 构建失败：\n%s", j.ReleaseID, strings.Join(logs, "\n"))
-				j.ReleaseID = ""
-				return errors.New("妙搭发布构建失败：" + strings.Join(logs, "；"))
-			}
-		}
-		select {
-		case <-pollCtx.Done():
-			return errors.New("发布状态查询超时，可重试查询同一个发布")
-		case <-ticker.C:
-		}
-	}
-}
-
 func releasePayload(detail map[string]any) (string, map[string]any) {
 	if release, ok := detail["release"].(map[string]any); ok {
+		// 网关可能把节点和失败日志放在 release 外，外层字段优先。
+		for _, key := range []string{"current_node_info", "error_logs"} {
+			if value, exists := detail[key]; exists && release != nil {
+				release[key] = value
+			}
+		}
 		return nestedString(release, "status"), release
 	}
 	return nestedString(detail, "status"), detail

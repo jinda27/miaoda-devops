@@ -32,7 +32,7 @@ func (r *FileJobRepository) PruneDeploymentHistory() (int, error) {
 		counts[job.Profile]++
 		// 较早的运行中任务结束后再清理。
 		if counts[job.Profile] <= domain.DeploymentHistoryLimit ||
-			(job.Status != domain.JobSuccess && job.Status != domain.JobFailed) {
+			!job.IsFinished() {
 			continue
 		}
 		// 整体移除旧记录、日志和任务临时文件。

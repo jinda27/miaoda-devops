@@ -40,6 +40,10 @@ type Job struct {
 	OverwriteConfirmation string         `json:"overwriteConfirmation,omitempty"`
 	ResetDatabases        []string       `json:"resetDatabases,omitempty"`
 	ReleaseID             string         `json:"releaseId,omitempty"`
+	ApplyReason           string         `json:"applyReason,omitempty"`
+	ApprovalRequired      bool           `json:"approvalRequired,omitempty"`
+	SubmittedReason       string         `json:"submittedReason,omitempty"`
+	ApprovalURL           string         `json:"approvalUrl,omitempty"`
 	OnlineURL             string         `json:"onlineUrl,omitempty"`
 	QueuedAt              *time.Time     `json:"queuedAt,omitempty"`
 	StartedAt             *time.Time     `json:"startedAt,omitempty"`
@@ -85,7 +89,7 @@ func (j *Job) Finish(err error) {
 
 func (j *Job) FinishAt(err error, now time.Time) {
 	// 已结算任务不重复累计时间。
-	if j.Status == JobSuccess || j.Status == JobFailed {
+	if j.IsFinished() || j.WaitingForRelease() {
 		return
 	}
 	// 仅计入实际执行，排队另行结算。
@@ -93,6 +97,21 @@ func (j *Job) FinishAt(err error, now time.Time) {
 		j.DurationMs += elapsedMilliseconds(j.StartedAt, now)
 	} else if j.Status == JobQueued {
 		j.QueueDurationMs += elapsedMilliseconds(j.QueuedAt, now)
+	}
+	// 移交审批是本地终态；缺少明确审批节点的未知结果仍可手动查询。
+	if errors.Is(err, ErrReleaseSubmitted) || errors.Is(err, ErrAwaitingResult) {
+		j.Status, j.Message, j.Failure = JobAwaitingResult, err.Error(), nil
+		stepStatus := StepAwaitingResult
+		if errors.Is(err, ErrReleaseSubmitted) {
+			j.Status, j.FinishedAt, stepStatus = JobReleaseSubmitted, &now, StepReleaseSubmitted
+			j.OnlineURL = ""
+		}
+		for i := range j.Steps {
+			if j.Steps[i].Status == StepRunning {
+				j.Steps[i].SetStatus(stepStatus, j.Message, now)
+			}
+		}
+		return
 	}
 	j.FinishedAt = &now
 	if err == nil {
@@ -172,7 +191,7 @@ func (j *Job) PrepareRetryAt(now time.Time) error {
 	resumeIndex := -1
 	// 优先从明确失败的节点继续。
 	for i := range j.Steps {
-		if j.Steps[i].Status == StepFailed {
+		if j.Steps[i].Status == StepFailed || j.Steps[i].Status == StepAwaitingResult {
 			resumeIndex = i
 			break
 		}
@@ -195,6 +214,7 @@ func (j *Job) PrepareRetryAt(now time.Time) error {
 	}
 	j.ResumeFrom = j.Steps[resumeIndex].Key
 	j.Status, j.Message, j.Failure, j.UpdatedAt = JobQueued, "", nil, now
+	j.ApprovalURL = ""
 	j.QueuedAt, j.StartedAt, j.FinishedAt = &now, nil, nil
 	// 仅重置中断节点及其后续节点。
 	for i := resumeIndex; i < len(j.Steps); i++ {

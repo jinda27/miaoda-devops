@@ -103,9 +103,15 @@ func (s *Service) ListJobs(kind, profile string) ([]domain.Job, error) {
 		}
 		return result[i].CreatedAt.After(result[j].CreatedAt)
 	})
-	// 部署列表最多显示最新十次任务。
+	// 历史窗口之外的待审批任务仍需提供查询入口。
 	if kind == "deploy" && len(result) > domain.DeploymentHistoryLimit {
-		result = result[:domain.DeploymentHistoryLimit]
+		visible := result[:domain.DeploymentHistoryLimit]
+		for _, job := range result[domain.DeploymentHistoryLimit:] {
+			if job.WaitingForRelease() {
+				visible = append(visible, job)
+			}
+		}
+		result = visible
 	}
 	// 仅打包记录按应用去重。
 	if kind != "package" {
@@ -143,7 +149,7 @@ func (s *Service) StartPackage(ctx context.Context, profile, appID string) (doma
 	return s.newJob(ctx, job)
 }
 
-func (s *Service) StartDeploy(ctx context.Context, profile, importID, name string) (domain.Job, int, error) {
+func (s *Service) StartDeploy(ctx context.Context, profile, importID, name, reason string, approvalRequired bool) (domain.Job, int, error) {
 	imported, status, err := s.deploymentPackage(importID)
 	if err != nil {
 		return domain.Job{}, status, err
@@ -158,7 +164,7 @@ func (s *Service) StartDeploy(ctx context.Context, profile, importID, name strin
 	}
 	job := domain.Job{
 		Kind: "deploy", Profile: profile, Name: name, Source: imported.Meta.App,
-		ImportID: importID, Steps: domain.NewSteps(labels...),
+		ImportID: importID, Steps: domain.NewSteps(labels...), ApplyReason: reason, ApprovalRequired: approvalRequired,
 	}
 	return s.newJob(ctx, job)
 }
@@ -177,6 +183,12 @@ func (s *Service) deploymentPackage(importID string) (domain.Attachment, int, er
 func (s *Service) newJob(ctx context.Context, job domain.Job) (domain.Job, int, error) {
 	// 创建部署后清理旧记录，先释放入队锁再执行。
 	if job.Kind == "deploy" {
+		// 入队前检查理由，以免发布阶段才发现输入错误。
+		if job.ApprovalRequired || job.ApplyReason != "" {
+			if err := job.SetApplyReason(job.ApplyReason); err != nil {
+				return domain.Job{}, 400, err
+			}
+		}
 		defer s.pruneDeploymentHistory()
 	}
 	s.mu.Lock()
@@ -198,7 +210,7 @@ func (s *Service) newJob(ctx context.Context, job domain.Job) (domain.Job, int, 
 						item.OverwriteConfirmation == job.OverwriteConfirmation {
 						return item, 200, nil
 					}
-					if item.Status == domain.JobQueued || item.Status == domain.JobRunning {
+					if item.HoldsTarget() {
 						return domain.Job{}, 409, errors.New("目标应用已有进行中的部署任务")
 					}
 				}
@@ -255,7 +267,9 @@ func (s *Service) runJob(job domain.Job) {
 	}
 	job.Finish(err)
 	// 失败也记录终态，确保异常归属对应步骤。
-	if err != nil {
+	if job.WaitingForRelease() || job.Status == domain.JobReleaseSubmitted {
+		diagnostics.Record(ctx, "info", "%s", job.Message)
+	} else if err != nil {
 		for _, step := range job.Steps {
 			if step.Status == domain.StepFailed {
 				s.Miaoda.SetStep(&job, step.Key, step.Status, step.Detail)
@@ -273,7 +287,7 @@ func (s *Service) runJob(job domain.Job) {
 	if saveErr := s.Jobs.Save(&job); saveErr != nil {
 		log.Printf("[job] persist_failed job_id=%s phase=finish error=%q", job.ID, saveErr)
 	}
-	if err != nil {
+	if err != nil && job.Status == domain.JobFailed {
 		log.Printf("[job] finished job_id=%s status=%s duration_ms=%d total_duration_ms=%d queue_duration_ms=%d target_id=%s error=%q",
 			job.ID, job.Status, time.Since(started).Milliseconds(), job.DurationMs, job.QueueDurationMs, job.TargetID, diagnostics.Sanitize(err.Error()))
 		return
@@ -285,6 +299,10 @@ func (s *Service) runJob(job domain.Job) {
 func (s *Service) deployJob(ctx context.Context, job *domain.Job) error {
 	const validate = "校验并解压安装包"
 	resuming := job.ResumeFrom != ""
+	// 发布断点只需目标应用和已推送的分支，无须安装包或重新执行部署。
+	if job.ResumeFrom == "发布上线" && domain.AppIDPattern.MatchString(job.TargetID) {
+		return s.Miaoda.PublishRelease(ctx, job, s.Jobs.JobDir(job.ID))
+	}
 	if !resuming {
 		s.Miaoda.SetStep(job, validate, domain.StepRunning, "")
 	}
@@ -333,6 +351,21 @@ func (s *Service) interruptJobs() error {
 	}
 	// 将进程重启前的运行中任务标记为失败。
 	for _, job := range jobs {
+		// 旧版已经确认待审批的任务就地结单，不再占用目标或发起发布。
+		if job.Status == "awaiting_approval" {
+			at := job.UpdatedAt
+			job.Status, job.FinishedAt, job.Message = domain.JobReleaseSubmitted, &at, domain.ErrReleaseSubmitted.Error()
+			job.OnlineURL, job.Failure, job.SubmittedReason = "", nil, job.ApplyReason
+			for i := range job.Steps {
+				if job.Steps[i].Status == "awaiting_approval" {
+					job.Steps[i].SetStatus(domain.StepReleaseSubmitted, job.Message, at)
+				}
+			}
+			if err := s.Jobs.Save(&job); err != nil {
+				return err
+			}
+			continue
+		}
 		if job.Status == domain.JobRunning || job.Status == domain.JobQueued {
 			previousStatus := job.Status
 			s.readDeployState(&job)

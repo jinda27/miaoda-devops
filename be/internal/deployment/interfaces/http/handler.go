@@ -212,9 +212,9 @@ func (h *Handler) startDeploy(w http.ResponseWriter, r *http.Request) {
 	var status int
 	var err error
 	if strings.TrimSpace(input.TargetURL) != "" || input.ConfirmedID != "" || input.Confirmation != "" {
-		job, status, err = h.service.StartOverwrite(r.Context(), input.Profile, input.ImportID, input.TargetURL, input.ConfirmedID, input.Confirmation)
+		job, status, err = h.service.StartOverwrite(r.Context(), input.Profile, input.ImportID, input.TargetURL, input.ConfirmedID, input.Confirmation, input.ApplyReason, input.ApprovalRequired)
 	} else {
-		job, status, err = h.service.StartDeploy(r.Context(), input.Profile, input.ImportID, input.Name)
+		job, status, err = h.service.StartDeploy(r.Context(), input.Profile, input.ImportID, input.Name, input.ApplyReason, input.ApprovalRequired)
 	}
 	if err != nil {
 		failJSON(w, status, err)

@@ -292,7 +292,7 @@ small { color: var(--muted); font-size: 0.85rem; }
 .pill.success { background: #e7f4ed; color: #246444; }
 .pill.running, .pill.queued { background: var(--accent-light); color: var(--accent); }
 .pill.failed { background: #fcecee; color: #9c2942; }
-.pill.warning { background: #fff0d9; color: #80520d; }
+.pill.warning, .pill.release_submitted { background: #fff0d9; color: #80520d; }
 .pill.blocked { color: #63687a; }
 
 .search {
@@ -419,7 +419,7 @@ tbody tr:hover { background: #fcfcff; }
 .progress-track span { flex: 1; height: 5px; border-radius: 4px; background: #ececf4; transition: background-color .2s; }
 .progress-track .success, .progress-track .skipped { background: #6b58d7; }
 .progress-track .running { background: #b2a4ff; animation: pulse 1.7s ease-in-out infinite; }
-.progress-track .warning { background: #a77635; }
+.progress-track .warning, .progress-track .release_submitted { background: #a77635; }
 .progress-track .failed { background: #ba3f54; }
 .progress-count { font-size: .82rem; margin-bottom: 10px; }
 .timing-summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 20px; padding: 8px 0; font-size: .82rem; color: var(--muted); }

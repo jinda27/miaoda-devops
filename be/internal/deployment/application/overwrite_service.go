@@ -70,7 +70,7 @@ func (s *Service) PreviewOverwrite(ctx context.Context, profile, importID, targe
 	return preview, 200, nil
 }
 
-func (s *Service) StartOverwrite(ctx context.Context, profile, importID, targetURL, confirmedID, confirmation string) (domain.Job, int, error) {
+func (s *Service) StartOverwrite(ctx context.Context, profile, importID, targetURL, confirmedID, confirmation, reason string, approvalRequired bool) (domain.Job, int, error) {
 	id, err := overwriteAppID(targetURL)
 	if err != nil {
 		return domain.Job{}, 400, err
@@ -99,7 +99,7 @@ func (s *Service) StartOverwrite(ctx context.Context, profile, importID, targetU
 	job := domain.Job{
 		Kind: "deploy", Profile: profile, Name: preview.Plan.App.Name, Source: imported.Meta.App,
 		ImportID: importID, TargetID: preview.Plan.App.ID, Overwrite: &preview.Plan, Steps: domain.NewSteps(labels...),
-		OverwriteConfirmation: preview.Confirmation,
+		OverwriteConfirmation: preview.Confirmation, ApplyReason: reason, ApprovalRequired: approvalRequired,
 	}
 	return s.newJob(ctx, job)
 }

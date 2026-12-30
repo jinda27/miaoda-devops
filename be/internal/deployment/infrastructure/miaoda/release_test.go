@@ -142,7 +142,7 @@ fi
 				defer cancel()
 				// 从已有发布继续，避免执行部署写操作。
 				if flow == "full_stack" {
-					err = client.releaseFullStack(ctx, &job, work)
+					err = client.PublishRelease(ctx, &job, work)
 				} else {
 					err = client.DeploySource(ctx, &job, work, "")
 				}

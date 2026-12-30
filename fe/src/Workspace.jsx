@@ -6,8 +6,11 @@ import StepLogDialog from './StepLogDialog.jsx'
 const appTypes = { full_stack: '全栈应用', frontend: '前端应用', html: '创意应用' }
 const statuses = {
   pending: '待执行', queued: '排队中', running: '进行中', success: '完成',
-  failed: '失败', skipped: '已跳过', warning: '需检查', blocked: '未执行',
+  failed: '失败', skipped: '已跳过', warning: '需检查', blocked: '未执行', release_submitted: '已提交发布',
+  awaiting_result: '等待发布结果',
 }
+
+const waitingForRelease = (status) => status === 'awaiting_result'
 
 function Status({ status }) {
   return <span className={'pill ' + status}>{statuses[status] || status}</span>
@@ -39,7 +42,7 @@ function formatSize(bytes) {
 }
 
 function queueRetry(job) {
-  let resumeIndex = job.steps.findIndex(({ status }) => status === 'failed')
+  let resumeIndex = job.steps.findIndex(({ status }) => status === 'failed' || waitingForRelease(status))
   // 兼容没有明确失败节点的中断任务。
   if (resumeIndex < 0) {
     resumeIndex = job.steps.findIndex(({ status }) => status === 'blocked' || status === 'pending')
@@ -120,8 +123,8 @@ export default function Workspace({ profile, page, onAccount }) {
         // 新打包立即替换同一应用的旧记录。
         return job.kind !== 'package' || !job.source?.app_id || item.source?.app_id !== job.source.app_id
       })]
-      // 新部署创建后立即将记录列表限制为十条。
-      return job.kind === 'deploy' ? next.slice(0, 10) : next
+      // 近期历史以外仍展示待审批任务，保留查询入口。
+      return job.kind === 'deploy' ? next.filter((item, index) => index < 10 || waitingForRelease(item.status)) : next
     })
     selectJob(job.id)
     setRevision((n) => n + 1)
@@ -492,12 +495,19 @@ function DeployPanel({ profile, onJob }) {
   const [targetApp, setTargetApp] = useState(null)
   const [overwritePreview, setOverwritePreview] = useState(null)
   const [confirmedId, setConfirmedId] = useState('')
+  const [reasonDraft, setReasonDraft] = useState(null)
+  const [approvalRequired, setApprovalRequired] = useState(false)
   const [uploading, setUploading] = useState(false)
   const [deploying, setDeploying] = useState(false)
   const [dragging, setDragging] = useState(false)
   const [error, setError] = useState('')
   const fileInput = useRef(null)
   const overwrite = Boolean(targetApp)
+  const supportsReason = ['frontend', 'full_stack'].includes(attachment?.meta.app.app_type)
+  const targetName = (overwrite ? overwritePreview?.plan.app.name || targetApp.name : name) || ''
+  const reasonName = targetName.replace(/[\s\p{Cc}\p{Cf}]+/gu, ' ').trim()
+  const defaultReason = `申请将「${reasonName || '目标应用'}」的安装包版本发布到生产环境，用于${overwrite ? '更新现有应用' : '启用新应用'}。`
+  const applyReason = reasonDraft ?? defaultReason
 
   function clearOverwritePreview() {
     setOverwritePreview(null)
@@ -517,6 +527,8 @@ function DeployPanel({ profile, onJob }) {
       data.append('file', file)
       const result = await api('imports', { data })
       setAttachment(result)
+      setReasonDraft(null)
+      setApprovalRequired(false)
       clearOverwritePreview()
       // 保留用户已输入的目标名称。
       setName((current) => current.trim() ? current : (result.meta.app.name || ''))
@@ -539,6 +551,11 @@ function DeployPanel({ profile, onJob }) {
     setDeploying(true)
     try {
       const data = { profile, importId: attachment.id, name: name.trim() }
+      // 仅在已确认目标策略时主动提供审批理由。
+      if (supportsReason && approvalRequired) {
+        data.approvalRequired = true
+        data.applyReason = applyReason
+      }
       if (overwrite) {
         data.targetUrl = 'https://miaoda.feishu.cn/app/' + targetApp.app_id
         if (!overwritePreview) {
@@ -579,6 +596,8 @@ function DeployPanel({ profile, onJob }) {
           </label>
           <TargetAppPicker profile={profile} value={targetApp} disabled={deploying} onChange={(app) => {
               setTargetApp(app)
+              setReasonDraft(null)
+              setApprovalRequired(false)
               clearOverwritePreview()
             }} />
           {error && <p className="notice danger" role="alert">{error}</p>}
@@ -596,6 +615,14 @@ function DeployPanel({ profile, onJob }) {
             {overwritePreview && <OverwriteReview profile={profile} plan={overwritePreview.plan}
               confirmedId={confirmedId} onConfirm={setConfirmedId} />}
             {!overwrite && <p className="deploy-summary">确认后将在 <strong>{profile}</strong> 创建应用并发布。</p>}
+            {supportsReason && (!overwrite || overwritePreview) && <>
+              <label><input type="checkbox" checked={approvalRequired} disabled={deploying}
+                onChange={(event) => setApprovalRequired(event.target.checked)} /> 目标已配置发布审批</label>
+              {approvalRequired ? <label className="field">发布申请理由
+                <input required value={applyReason} disabled={deploying} onChange={(event) => setReasonDraft(event.target.value)} />
+                <small>提交申请后，本次部署即结束。请在妙搭后台查看审批和上线结果。</small>
+              </label> : <p className="muted">默认不附理由。若妙搭要求填写，将使用：{defaultReason}</p>}
+            </>}
             <button className="button primary" disabled={uploading || deploying || (
               overwrite ? Boolean(overwritePreview && confirmedId.trim() !== overwritePreview.plan.app.app_id) : !name.trim()
             )}>
@@ -704,8 +731,9 @@ export function JobProgress({ job, onRetry, retrying, onRepackage, repackaging, 
   const slowestIndex = durations.reduce((best, duration, index) => (
     duration != null && duration > 0 && (best < 0 || duration > durations[best]) ? index : best
   ), -1)
-  const advanced = job.steps.filter(({ status }) => ['success', 'warning', 'skipped'].includes(status)).length
+  const advanced = job.steps.filter(({ status }) => ['success', 'warning', 'skipped', 'release_submitted'].includes(status)).length
   const failed = job.status === 'failed'
+  const handedOff = job.status === 'release_submitted'
   const deployed = job.kind === 'deploy' && job.status === 'success'
   const failedStep = job.failure?.step || job.steps.find(({ status }) => status === 'failed')?.label
   const message = job.message || (failed ? job.failure?.summary : '')
@@ -743,13 +771,20 @@ export function JobProgress({ job, onRetry, retrying, onRepackage, repackaging, 
         {deployed && (
           <ProductionLink key={job.id + ':' + (job.onlineUrl || '')} url={job.onlineUrl} />
         )}
-        {job.resumeFrom && !failed && <p className="resume-status">断点续跑：从“{job.resumeFrom}”继续</p>}
+        {job.resumeFrom && !failed && !handedOff && <p className="resume-status">断点续跑：从“{job.resumeFrom}”继续</p>}
         {message && <div className={'notice progress-message ' + (failed ? 'danger' : 'info')} role={failed ? 'alert' : 'status'}>
           <span>{message}</span>
           {failed && <button type="button" className="text-button" onClick={() => setLogStep(
             job.steps.find(({ status }) => status === 'failed')
               || job.steps.find(({ label }) => label === failedStep) || job.steps[0],
           )}>查看异常日志</button>}
+        </div>}
+        {handedOff && <div className="deploy-summary">
+          <div>发布 ID：{job.releaseId}</div>
+          {job.submittedReason && <div>申请理由：{job.submittedReason}</div>}
+          {job.approvalUrl?.startsWith('https://')
+            ? <a href={job.approvalUrl} target="_blank" rel="noreferrer">查看审批单</a>
+            : <span>未返回审批链接，可到妙搭后台查看。</span>}
         </div>}
         <ol className="step-list">
           {job.steps.map((step, index) => (
@@ -785,6 +820,9 @@ export function JobProgress({ job, onRetry, retrying, onRepackage, repackaging, 
           )}
           {job.kind === 'deploy' && failed && <button className="button secondary" disabled={retrying} onClick={onRetry}>
             {retrying ? '正在继续…' : retryStep ? `从“${retryStep}”继续` : '继续部署'}
+          </button>}
+          {waitingForRelease(job.status) && <button className="button primary" disabled={retrying} onClick={onRetry}>
+            查询发布结果
           </button>}
         </div>
       </div>

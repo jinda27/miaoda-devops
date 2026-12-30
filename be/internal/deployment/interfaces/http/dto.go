@@ -18,12 +18,14 @@ type packageRequest struct {
 }
 
 type deployRequest struct {
-	Profile      string `json:"profile"`
-	ImportID     string `json:"importId"`
-	Name         string `json:"name"`
-	TargetURL    string `json:"targetUrl"`
-	ConfirmedID  string `json:"confirmedId"`
-	Confirmation string `json:"confirmation"`
+	Profile          string `json:"profile"`
+	ImportID         string `json:"importId"`
+	Name             string `json:"name"`
+	TargetURL        string `json:"targetUrl"`
+	ConfirmedID      string `json:"confirmedId"`
+	Confirmation     string `json:"confirmation"`
+	ApplyReason      string `json:"applyReason"`
+	ApprovalRequired bool   `json:"approvalRequired"`
 }
 
 func readJSON(w http.ResponseWriter, r *http.Request, dest any) error {
